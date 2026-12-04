@@ -3,9 +3,11 @@ package yumi
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,6 +26,88 @@ const (
 // yumiGenCtxKey preserves the owning core generation context across context.WithoutCancel inside
 // Xray's dialerProxy redirect().
 type yumiGenCtxKey struct{}
+
+// yumiProbeCallKey carries a per-probe lifecycle state across context.WithoutCancel boundaries
+// (dialerProxy/fragment redirect, splithttp/XHTTP requests, and gRPC connector dials) so every OS
+// socket opened for an ephemeral probe honors that probe's timeout, fail-fast abort, and Cancel().
+type yumiProbeCallKey struct{}
+
+type probeCallState struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	closed  atomic.Bool
+	mu      sync.Mutex
+	closers []io.Closer
+}
+
+func newProbeCallState(ctx context.Context, cancel context.CancelFunc) *probeCallState {
+	return &probeCallState{
+		ctx:    ctx,
+		cancel: cancel,
+	}
+}
+
+func withProbeCallState(ctx context.Context, ps *probeCallState) context.Context {
+	if ps == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, yumiProbeCallKey{}, ps)
+}
+
+func probeCallFromContext(ctx context.Context) *probeCallState {
+	if ctx == nil {
+		return nil
+	}
+	ps, _ := ctx.Value(yumiProbeCallKey{}).(*probeCallState)
+	return ps
+}
+
+func (s *probeCallState) err() error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (s *probeCallState) trackCloser(c io.Closer) bool {
+	if c == nil {
+		return true
+	}
+	if s.closed.Load() {
+		return false
+	}
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return false
+	}
+	s.closers = append(s.closers, c)
+	s.mu.Unlock()
+	return true
+}
+
+func (s *probeCallState) failFast() {
+	s.closeAll()
+}
+
+func (s *probeCallState) closeAll() {
+	s.mu.Lock()
+	s.closed.Store(true)
+	closers := s.closers
+	s.closers = nil
+	s.mu.Unlock()
+
+	if s.cancel != nil {
+		s.cancel()
+	}
+	for _, c := range closers {
+		_ = c.Close()
+	}
+}
 
 var (
 	systemDialerOnce sync.Once
@@ -182,7 +266,10 @@ func protectControl(network, address string, c syscall.RawConn) error {
 	}
 
 	internet.ControllersLock.Lock()
-	controllers := append([]func(network, address string, c syscall.RawConn) error(nil), internet.Controllers...)
+	var controllers []func(network, address string, c syscall.RawConn) error
+	if len(internet.Controllers) > 0 {
+		controllers = append([]func(network, address string, c syscall.RawConn) error(nil), internet.Controllers...)
+	}
 	internet.ControllersLock.Unlock()
 	for _, ctl := range controllers {
 		if err := ctl(network, address, c); err != nil {
@@ -190,6 +277,34 @@ func protectControl(network, address string, c syscall.RawConn) error {
 		}
 	}
 	return nil
+}
+
+func resolveUDPAddrContext(ctx context.Context, dest v2net.Destination) (*net.UDPAddr, error) {
+	if dest.Address.Family().IsIP() {
+		return &net.UDPAddr{
+			IP:   dest.Address.IP(),
+			Port: int(dest.Port),
+		}, nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, dest.Address.Domain())
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("no IP addresses resolved for " + dest.Address.Domain())
+	}
+	chosen := ips[0]
+	for _, ipAddr := range ips {
+		if v4 := ipAddr.IP.To4(); v4 != nil {
+			chosen = net.IPAddr{IP: v4, Zone: ipAddr.Zone}
+			break
+		}
+	}
+	return &net.UDPAddr{
+		IP:   chosen.IP,
+		Port: int(dest.Port),
+		Zone: chosen.Zone,
+	}, nil
 }
 
 func (*yumiSystemDialer) Dial(
@@ -202,7 +317,19 @@ func (*yumiSystemDialer) Dial(
 		return nil, err
 	}
 	dialCtx := ctx
-	if genCtx := genCtxForDial(ctx); genCtx != nil {
+	ps := probeCallFromContext(ctx)
+	if ps != nil {
+		if err := ps.err(); err != nil {
+			return nil, err
+		}
+		// ps.ctx is a child of probeCtx with this probe's deadline and fail-fast cancellation,
+		// surviving context.WithoutCancel in dialerProxy (fragment) and splithttp (XHTTP).
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(ps.ctx, cancel)
+		defer stop()
+	} else if genCtx := genCtxForDial(ctx); genCtx != nil {
 		if err := genCtx.Err(); err != nil {
 			return nil, err
 		}
@@ -214,7 +341,7 @@ func (*yumiSystemDialer) Dial(
 	}
 
 	if dest.Network == v2net.Network_UDP {
-		destAddr, err := net.ResolveUDPAddr("udp", dest.NetAddr())
+		destAddr, err := resolveUDPAddrContext(dialCtx, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -231,6 +358,13 @@ func (*yumiSystemDialer) Dial(
 		if err != nil {
 			return nil, err
 		}
+		if ps != nil && !ps.trackCloser(packetConn) {
+			_ = packetConn.Close()
+			if err := ps.err(); err != nil {
+				return nil, err
+			}
+			return nil, context.Canceled
+		}
 		return &internet.PacketConnWrapper{
 			PacketConn: packetConn,
 			Dest:       destAddr,
@@ -244,7 +378,12 @@ func (*yumiSystemDialer) Dial(
 		Count:    -1,
 	}
 	keepAlive := time.Duration(0)
-	if sockopt != nil {
+	if ps != nil {
+		// Ephemeral single-request probe sockets never live long enough for TCP keepalives;
+		// skipping them avoids three redundant setsockopt syscalls per probed server.
+		keepAlive = -1
+		keepAliveConfig.Enable = false
+	} else if sockopt != nil {
 		if sockopt.TcpKeepAliveIdle*sockopt.TcpKeepAliveInterval < 0 {
 			return nil, errors.New("invalid TcpKeepAliveIdle or TcpKeepAliveInterval value")
 		}
@@ -270,5 +409,22 @@ func (*yumiSystemDialer) Dial(
 	if sockopt != nil && sockopt.TcpMptcp {
 		dialer.SetMultipathTCP(true)
 	}
-	return dialer.DialContext(dialCtx, dest.Network.SystemString(), dest.NetAddr())
+	conn, err := dialer.DialContext(dialCtx, dest.Network.SystemString(), dest.NetAddr())
+	if err != nil {
+		// Fail-fast on non-raced probe TCP dial errors (e.g. ECONNREFUSED/timeout inside a
+		// dialerProxy/fragment freedom handler) so Xray's uncancellable retry.ExponentialBackoff
+		// does not stall the worker for 1-2s per unreachable server.
+		if ps != nil && (sockopt == nil || sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0) {
+			ps.failFast()
+		}
+		return nil, err
+	}
+	if ps != nil && !ps.trackCloser(conn) {
+		_ = conn.Close()
+		if err := ps.err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	return conn, nil
 }

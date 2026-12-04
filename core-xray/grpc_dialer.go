@@ -205,22 +205,49 @@ func acquireYumiGrpcEntry(
 	tlsConfig := xtls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
 	sockopt := streamSettings.SocketSettings
+	ps := probeCallFromContext(ctx)
 
-	dialOptions := []grpc.DialOption{
-		grpc.WithConnectParams(grpc.ConnectParams{
+	connectParams := grpc.ConnectParams{
+		Backoff: backoff.Config{
+			BaseDelay:  500 * time.Millisecond,
+			Multiplier: 1.5,
+			Jitter:     0.2,
+			MaxDelay:   19 * time.Second,
+		},
+		MinConnectTimeout: 5 * time.Second,
+	}
+	if probeOnly {
+		connectParams = grpc.ConnectParams{
 			Backoff: backoff.Config{
-				BaseDelay:  500 * time.Millisecond,
+				BaseDelay:  100 * time.Millisecond,
 				Multiplier: 1.5,
 				Jitter:     0.2,
-				MaxDelay:   19 * time.Second,
+				MaxDelay:   500 * time.Millisecond,
 			},
-			MinConnectTimeout: 5 * time.Second,
-		}),
+			MinConnectTimeout: 2 * time.Second,
+		}
+	}
+
+	dialOptions := []grpc.DialOption{
+		grpc.WithConnectParams(connectParams),
 		grpc.WithContextDialer(func(gctx context.Context, s string) (net.Conn, error) {
 			if err := gctx.Err(); err != nil {
 				return nil, err
 			}
-			if genCtx != nil {
+			if ps != nil {
+				if err := ps.err(); err != nil {
+					return nil, err
+				}
+				var cancel context.CancelFunc
+				gctx, cancel = context.WithCancel(gctx)
+				defer cancel()
+				stop := context.AfterFunc(ps.ctx, cancel)
+				defer stop()
+				gctx = withProbeCallState(gctx, ps)
+				if genCtx != nil {
+					gctx = withGenCtxValue(gctx, genCtx)
+				}
+			} else if genCtx != nil {
 				if err := genCtx.Err(); err != nil {
 					return nil, err
 				}
@@ -325,9 +352,14 @@ func acquireYumiGrpcEntry(
 	}
 
 	yumiGrpcMu.Lock()
-	if genCtx != nil && genCtx.Err() != nil {
+	if (genCtx != nil && genCtx.Err() != nil) || (ps != nil && ps.err() != nil) {
 		yumiGrpcMu.Unlock()
 		_ = conn.Close()
+		if ps != nil {
+			if err := ps.err(); err != nil {
+				return nil, err
+			}
+		}
 		return nil, genCtx.Err()
 	}
 	if raceEntry, found := yumiGrpcMap[key]; found && !raceEntry.closed && raceEntry.genCtx == genCtx && raceEntry.probeOnly == probeOnly && raceEntry.conn.GetState() != connectivity.Shutdown {

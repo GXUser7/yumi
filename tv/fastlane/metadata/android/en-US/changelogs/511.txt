@@ -1,0 +1,3 @@
+- Dramatically sped up URL-test latency checks for large (500+ server) subscriptions with higher Xray probe concurrency, fail-fast dead-node handling, parallel cancellable DoH resolution, compact probe configs, and batched storage updates.
+- Hardened auto-connect and boot startup by launching the foreground VPN service synchronously before latency sweeps.
+- Rebuilt Xray core (libyumi.aar) with fast probe cancellation and zero socket leaks across all transports.

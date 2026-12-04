@@ -3,6 +3,7 @@ package com.mydrop.vpn.vpn
 import android.app.PendingIntent
 import android.view.View
 import com.mydrop.vpn.core.model.VpnState
+import com.mydrop.vpn.data.ConnectPreflight
 import com.mydrop.vpn.shared.R
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
@@ -80,6 +81,206 @@ class TunnelWidgetProviderTest {
             toggleActionFor(VpnState.Connected(nodeId = "n1", connectedAtEpochMillis = 1L)),
         )
         assertEquals(ToggleAction.Ignore, toggleActionFor(VpnState.Disconnecting))
+    }
+
+    @Test
+    fun `handleWidgetToggle starts connect service synchronously when Ready and never opens app`() {
+        listOf(
+            VpnState.Disconnected,
+            VpnState.Failed(nodeId = "n1", message = "previous failure"),
+        ).forEach { initialState ->
+            var disconnected = 0
+            var preflightCalls = 0
+            var serviceStarts = 0
+            var appOpens = 0
+            var failures = 0
+
+            val result = handleWidgetToggle(
+                currentState = initialState,
+                disconnect = { disconnected++ },
+                preflight = {
+                    preflightCalls++
+                    ConnectPreflight.Ready
+                },
+                startConnectService = {
+                    serviceStarts++
+                    Result.success(Unit)
+                },
+                onStartServiceFailed = { failures++ },
+                openApp = { appOpens++ },
+            )
+
+            assertEquals(WidgetToggleResult.StartedConnectService, result)
+            assertEquals(0, disconnected)
+            assertEquals(1, preflightCalls)
+            assertEquals(1, serviceStarts)
+            assertEquals(0, failures)
+            assertEquals(0, appOpens)
+        }
+    }
+
+    @Test
+    fun `handleWidgetToggle opens app without starting FGS when consent or servers are missing`() {
+        listOf(
+            ConnectPreflight.NeedsConsent,
+            ConnectPreflight.Rejected("no servers"),
+        ).forEach { preflightResult ->
+            var serviceStarts = 0
+            var appOpens = 0
+            var failures = 0
+
+            val result = handleWidgetToggle(
+                currentState = VpnState.Disconnected,
+                disconnect = { error("disconnect should not run") },
+                preflight = { preflightResult },
+                startConnectService = {
+                    serviceStarts++
+                    Result.success(Unit)
+                },
+                onStartServiceFailed = { failures++ },
+                openApp = { appOpens++ },
+            )
+
+            assertEquals(WidgetToggleResult.OpenedApp, result)
+            assertEquals(0, serviceStarts)
+            assertEquals(0, failures)
+            assertEquals(1, appOpens)
+        }
+    }
+
+    @Test
+    fun `handleWidgetToggle logs and falls back to opening app if FGS start throws`() {
+        val reported = mutableListOf<Throwable>()
+        var appOpens = 0
+
+        val result = handleWidgetToggle(
+            currentState = VpnState.Disconnected,
+            disconnect = { error("disconnect should not run") },
+            preflight = { ConnectPreflight.Ready },
+            startConnectService = { Result.failure(IllegalStateException("FGS restricted")) },
+            onStartServiceFailed = { reported += it },
+            openApp = { appOpens++ },
+        )
+
+        assertEquals(WidgetToggleResult.OpenedApp, result)
+        assertEquals(1, reported.size)
+        assertEquals("FGS restricted", reported.single().message)
+        assertEquals(1, appOpens)
+    }
+
+    @Test
+    fun `handleWidgetToggle disconnects when Connecting or Connected and ignores when Disconnecting`() {
+        val activeStates = VpnState.Connecting.Phase.entries.map { phase ->
+            VpnState.Connecting("n1", phase)
+        } + VpnState.Connected("n1", 100L)
+
+        activeStates.forEach { state ->
+            var disconnects = 0
+            val result = handleWidgetToggle(
+                currentState = state,
+                disconnect = { disconnects++ },
+                preflight = { error("preflight must not run while disconnecting") },
+                startConnectService = { error("FGS must not start while disconnecting") },
+                onStartServiceFailed = { error("unexpected failure") },
+                openApp = { error("app must not open while disconnecting") },
+            )
+            assertEquals(WidgetToggleResult.Disconnected, result)
+            assertEquals(1, disconnects)
+        }
+
+        val ignored = handleWidgetToggle(
+            currentState = VpnState.Disconnecting,
+            disconnect = { error("must ignore while Disconnecting") },
+            preflight = { error("must ignore while Disconnecting") },
+            startConnectService = { error("must ignore while Disconnecting") },
+            onStartServiceFailed = { error("must ignore while Disconnecting") },
+            openApp = { error("must ignore while Disconnecting") },
+        )
+        assertEquals(WidgetToggleResult.Ignored, ignored)
+    }
+
+    @Test
+    fun `handleBootConnect preserves boot logging semantics without opening UI`() {
+        // Disabled: no work at all.
+        assertEquals(
+            BootConnectResult.Disabled,
+            handleBootConnect(
+                autoConnectOnBoot = false,
+                preflight = { error("must not preflight when disabled") },
+                startConnectService = { error("must not start service when disabled") },
+                onNeedsConsent = { error("must not log consent when disabled") },
+                onRejected = { error("must not log rejected when disabled") },
+            ),
+        )
+
+        // Ready: starts FGS synchronously.
+        var serviceStarts = 0
+        assertEquals(
+            BootConnectResult.StartedConnectService,
+            handleBootConnect(
+                autoConnectOnBoot = true,
+                preflight = { ConnectPreflight.Ready },
+                startConnectService = {
+                    serviceStarts++
+                    Result.success(Unit)
+                },
+                onNeedsConsent = { error("unexpected") },
+                onRejected = { error("unexpected") },
+            ),
+        )
+        assertEquals(1, serviceStarts)
+
+        // NeedsConsent: logs permission warning silently without starting FGS.
+        var consentLogs = 0
+        assertEquals(
+            BootConnectResult.NeedsConsent,
+            handleBootConnect(
+                autoConnectOnBoot = true,
+                preflight = { ConnectPreflight.NeedsConsent },
+                startConnectService = { error("must not start FGS without consent") },
+                onNeedsConsent = { consentLogs++ },
+                onRejected = { error("unexpected") },
+            ),
+        )
+        assertEquals(1, consentLogs)
+
+        // Rejected & FGS exception: logs rejection reason silently.
+        val rejectedReasons = mutableListOf<String>()
+        assertEquals(
+            BootConnectResult.Rejected,
+            handleBootConnect(
+                autoConnectOnBoot = true,
+                preflight = { ConnectPreflight.Rejected("no filtered servers") },
+                startConnectService = { error("must not start FGS when rejected") },
+                onNeedsConsent = { error("unexpected") },
+                onRejected = { rejectedReasons += it },
+            ),
+        )
+        assertEquals(
+            BootConnectResult.Rejected,
+            handleBootConnect(
+                autoConnectOnBoot = true,
+                preflight = { ConnectPreflight.Ready },
+                startConnectService = { Result.failure(IllegalStateException("boot FGS denied")) },
+                onNeedsConsent = { error("unexpected") },
+                onRejected = { rejectedReasons += it },
+            ),
+        )
+        assertEquals(listOf("no filtered servers", "boot FGS denied"), rejectedReasons)
+    }
+
+    @Test
+    fun `ConnectSource wire round-trip and interactive flags match entry points`() {
+        MyDropVpnService.ConnectSource.entries.forEach { source ->
+            assertEquals(source, MyDropVpnService.ConnectSource.fromWire(source.wireValue))
+        }
+        assertEquals(MyDropVpnService.ConnectSource.System, MyDropVpnService.ConnectSource.fromWire(null))
+        assertEquals(MyDropVpnService.ConnectSource.System, MyDropVpnService.ConnectSource.fromWire("unknown"))
+
+        assertTrue(MyDropVpnService.ConnectSource.Widget.isInteractive)
+        assertTrue(MyDropVpnService.ConnectSource.Tile.isInteractive)
+        assertFalse(MyDropVpnService.ConnectSource.Boot.isInteractive)
+        assertFalse(MyDropVpnService.ConnectSource.System.isInteractive)
     }
 
     @Test

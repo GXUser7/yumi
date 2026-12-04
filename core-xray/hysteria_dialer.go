@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"reflect"
-	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -17,12 +16,9 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/apernet/quic-go/quicvarint"
-	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
 	v2net "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	cserial "github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/bbr"
@@ -40,43 +36,6 @@ func init() {
 		return &xhysteria.Config{UdpIdleTimeout: 60}
 	}))
 	common.Must(internet.RegisterTransportDialer(yumiHysteriaProbeProtocolName, dialYumiHysteriaProbe))
-}
-
-// rewriteHysteriaProbeOutbounds points Hysteria2 outbounds in an ephemeral probe document at
-// [dialYumiHysteriaProbe] so each probe opens and immediately closes an isolated QUIC session
-// instead of sharing Xray's global hysteria clientManager cache across distinct credentials.
-func rewriteHysteriaProbeOutbounds(config *core.Config) error {
-	if config == nil {
-		return nil
-	}
-	for _, ob := range config.GetOutbound() {
-		if ob == nil || ob.SenderSettings == nil {
-			continue
-		}
-		msg, err := ob.SenderSettings.GetInstance()
-		if err != nil {
-			return err
-		}
-		senderCfg, ok := msg.(*proxyman.SenderConfig)
-		if !ok || senderCfg == nil || senderCfg.StreamSettings == nil {
-			continue
-		}
-		changed := false
-		if senderCfg.StreamSettings.ProtocolName == "hysteria" {
-			senderCfg.StreamSettings.ProtocolName = yumiHysteriaProbeProtocolName
-			changed = true
-		}
-		for _, ts := range senderCfg.StreamSettings.TransportSettings {
-			if ts != nil && ts.ProtocolName == "hysteria" {
-				ts.ProtocolName = yumiHysteriaProbeProtocolName
-				changed = true
-			}
-		}
-		if changed {
-			ob.SenderSettings = cserial.ToTypedMessage(senderCfg)
-		}
-	}
-	return nil
 }
 
 // dialYumiHysteriaProbe dials one fresh, uncached Hysteria2 TCP stream that honors ctx
@@ -117,25 +76,27 @@ func dialYumiHysteriaProbe(
 		InitialConnectionReceiveWindow: quicParams.InitConnReceiveWindow,
 		MaxConnectionReceiveWindow:     quicParams.MaxConnReceiveWindow,
 		MaxIdleTimeout:                 10 * time.Second,
-		KeepAlivePeriod:                time.Duration(quicParams.KeepAlivePeriod) * time.Second,
-		DisablePathMTUDiscovery: quicParams.DisablePathMtuDiscovery ||
-			(runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin"),
+		KeepAlivePeriod:                0,
+		// Probes send one small HTTP request and tear down immediately; PMTUD probe datagrams
+		// add wasted packets and noise to measured RTT.
+		DisablePathMTUDiscovery:  true,
 		EnableDatagrams:          true,
 		MaxDatagramFrameSize:     xhysteria.MaxDatagramFrameSize,
 		OmitMaxDatagramFrameSize: time.Now().After(time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)),
 		DisablePathManager:       true,
 	}
+	// Compact flow-control windows for single-request probes instead of 20MB streaming windows.
 	if quicParams.InitStreamReceiveWindow == 0 {
-		quicConfig.InitialStreamReceiveWindow = 8388608
+		quicConfig.InitialStreamReceiveWindow = 512 * 1024
 	}
 	if quicParams.MaxStreamReceiveWindow == 0 {
-		quicConfig.MaxStreamReceiveWindow = 8388608
+		quicConfig.MaxStreamReceiveWindow = 512 * 1024
 	}
 	if quicParams.InitConnReceiveWindow == 0 {
-		quicConfig.InitialConnectionReceiveWindow = 8388608 * 5 / 2
+		quicConfig.InitialConnectionReceiveWindow = 1024 * 1024
 	}
 	if quicParams.MaxConnReceiveWindow == 0 {
-		quicConfig.MaxConnectionReceiveWindow = 8388608 * 5 / 2
+		quicConfig.MaxConnectionReceiveWindow = 1024 * 1024
 	}
 
 	var hopIndex int
@@ -206,20 +167,25 @@ func dialYumiHysteriaProbe(
 	tr := &quic.Transport{Conn: pktConn}
 
 	var (
-		dialMu  sync.Mutex
-		qconn   *quic.Conn
-		aborted bool
+		dialMu    sync.Mutex
+		qconn     *quic.Conn
+		aborted   bool
+		closeOnce sync.Once
 	)
 	closeAll := func() {
-		dialMu.Lock()
-		aborted = true
-		qc := qconn
-		dialMu.Unlock()
-		if qc != nil {
-			_ = qc.CloseWithError(0x101, "")
-		}
-		_ = tr.Close()
-		_ = pktConn.Close()
+		closeOnce.Do(func() {
+			dialMu.Lock()
+			aborted = true
+			qc := qconn
+			dialMu.Unlock()
+			if qc != nil {
+				_ = qc.CloseWithError(0x101, "")
+			}
+			// Close pktConn before tr.Close(): quic.Transport.Close() waits on <-t.listening
+			// after SetReadDeadline, which is a no-op on FakePacketConn/cnc.Connection wrappers.
+			_ = pktConn.Close()
+			_ = tr.Close()
+		})
 	}
 
 	rt := &http3.Transport{
@@ -313,7 +279,7 @@ func dialYumiHysteriaProbe(
 		return nil, context.Canceled
 	}
 
-	return &yumiHysteriaProbeConn{
+	hyConn := &yumiHysteriaProbeConn{
 		stream:     stream,
 		qconn:      qc,
 		tr:         tr,
@@ -321,7 +287,15 @@ func dialYumiHysteriaProbe(
 		local:      qc.LocalAddr(),
 		remote:     qc.RemoteAddr(),
 		firstWrite: true,
-	}, nil
+	}
+	if ps := probeCallFromContext(ctx); ps != nil && !ps.trackCloser(hyConn) {
+		_ = hyConn.Close()
+		if err := ps.err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	return hyConn, nil
 }
 
 type yumiHysteriaProbeConn struct {
@@ -368,8 +342,8 @@ func (c *yumiHysteriaProbeConn) Close() error {
 		c.stream.CancelRead(0)
 		err = c.stream.Close()
 		_ = c.qconn.CloseWithError(0x100, "")
-		_ = c.tr.Close()
 		_ = c.pktConn.Close()
+		_ = c.tr.Close()
 	})
 	return err
 }

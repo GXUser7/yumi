@@ -65,6 +65,7 @@ class ProfileRepository(
     filesDir: File,
     scope: CoroutineScope,
     onWriteFailure: (Throwable) -> Unit = {},
+    saveDebounceMillis: Long = LATENCY_SAVE_DEBOUNCE_MILLIS,
 ) {
 
     private val store = JsonStore(
@@ -73,7 +74,16 @@ class ProfileRepository(
         defaultValue = ProfileState(),
         scope = scope,
         onWriteFailure = onWriteFailure,
+        // Coalesces burst latency writes during 500-server sweeps while structural edits flush immediately.
+        saveDebounceMillis = saveDebounceMillis,
     )
+
+    private fun updateUrgent(transform: (ProfileState) -> ProfileState) {
+        store.updateChanged(urgent = true, transform = transform)
+    }
+
+    /** Forces any debounced latency persistence to disk immediately. */
+    fun flush() = store.flush()
 
     val state: StateFlow<ProfileState> = store.state
 
@@ -109,7 +119,7 @@ class ProfileRepository(
         // subscription refresh, which the user cannot reach without scrolling there first.
         val stored = store.value.nodes
         if (stored.size != stored.distinctBy { it.id }.size) {
-            store.update { current ->
+            updateUrgent { current ->
                 val repaired = current.nodes.distinctById()
                 current.copy(
                     nodes = repaired,
@@ -132,7 +142,7 @@ class ProfileRepository(
         if (mapping.isEmpty()) return
         nodeIdMigration = mapping
 
-        store.update { current ->
+        updateUrgent { current ->
             val moved = current.nodes.map { node ->
                 mapping[node.id]?.let { node.copy(id = it) } ?: node
             }
@@ -164,7 +174,7 @@ class ProfileRepository(
      */
     private fun dropDemoContent() {
         if (store.value.subscriptions.none { it.id == DEMO_SUBSCRIPTION_ID }) return
-        store.update { current ->
+        updateUrgent { current ->
             val remaining = current.nodes.filterNot { it.subscriptionId == DEMO_SUBSCRIPTION_ID }
             current.copy(
                 nodes = remaining,
@@ -177,13 +187,13 @@ class ProfileRepository(
         }
     }
 
-    fun selectNode(nodeId: String) = store.update { it.copy(selectedNodeId = nodeId) }
+    fun selectNode(nodeId: String) = updateUrgent { it.copy(selectedNodeId = nodeId) }
 
     fun selectedNode(): ProxyNode? = store.value.let { s ->
         s.nodes.firstOrNull { it.id == s.selectedNodeId }
     }
 
-    fun addNodes(newNodes: List<ProxyNode>) = store.update { current ->
+    fun addNodes(newNodes: List<ProxyNode>) = updateUrgent { current ->
         // Re-adding a known server refreshes its metadata rather than duplicating the row.
         val merged = current.nodes.toMutableList()
         newNodes.forEach { node ->
@@ -207,7 +217,7 @@ class ProfileRepository(
      * A node with no TLS is left alone: there is no certificate to skip, and writing the flag
      * would put a field in the configuration the core ignores while the list claimed otherwise.
      */
-    fun setTlsInsecure(nodeId: String, insecure: Boolean) = store.update { current ->
+    fun setTlsInsecure(nodeId: String, insecure: Boolean) = updateUrgent { current ->
         current.copy(
             nodes = current.nodes.map { node ->
                 val tls = node.tls
@@ -217,7 +227,7 @@ class ProfileRepository(
         )
     }
 
-    fun removeNode(nodeId: String) = store.update { current ->
+    fun removeNode(nodeId: String) = updateUrgent { current ->
         val remaining = current.nodes.filterNot { it.id == nodeId }
         current.copy(
             nodes = remaining,
@@ -230,7 +240,7 @@ class ProfileRepository(
         )
     }
 
-    fun addSubscription(subscription: Subscription) = store.update { current ->
+    fun addSubscription(subscription: Subscription) = updateUrgent { current ->
         current.copy(subscriptions = current.subscriptions + subscription)
     }
 
@@ -257,7 +267,7 @@ class ProfileRepository(
             userAgentOverride = userAgentOverride,
             headers = headers,
         )
-        store.update { current ->
+        updateUrgent { current ->
             current.copy(
                 subscriptions = if (existing == null) {
                     current.subscriptions + imported
@@ -269,7 +279,7 @@ class ProfileRepository(
         return imported
     }
 
-    fun removeSubscription(subscriptionId: String) = store.update { current ->
+    fun removeSubscription(subscriptionId: String) = updateUrgent { current ->
         val remaining = current.nodes.filterNot { it.subscriptionId == subscriptionId }
         current.copy(
             subscriptions = current.subscriptions.filterNot { it.id == subscriptionId },
@@ -279,7 +289,7 @@ class ProfileRepository(
         )
     }
 
-    fun setSubscriptionEnabled(subscriptionId: String, enabled: Boolean) = store.update { current ->
+    fun setSubscriptionEnabled(subscriptionId: String, enabled: Boolean) = updateUrgent { current ->
         current.copy(
             subscriptions = current.subscriptions.map {
                 if (it.id == subscriptionId) it.copy(enabled = enabled) else it
@@ -306,7 +316,7 @@ class ProfileRepository(
     ): Pair<Int, Int> {
         var added = 0
         var removed = 0
-        store.update { current ->
+        updateUrgent { current ->
             // Providers routinely list the same endpoint twice — a duplicate row, or a second
             // label for the same server. Those collapse into one node here rather than in the
             // list, because a repeated id would also make the selection and the latency map
@@ -387,7 +397,7 @@ class ProfileRepository(
         subscriptionId: String,
         message: String,
         metadata: SubscriptionFailureMetadata? = null,
-    ) = store.update { current ->
+    ) = updateUrgent { current ->
         current.copy(
             subscriptions = current.subscriptions.map { sub ->
                 if (sub.id != subscriptionId) {
@@ -411,15 +421,23 @@ class ProfileRepository(
         current.copy(latencies = current.latencies + (result.nodeId to result))
     }
 
-    fun recordLatencies(results: List<LatencyResult>) = store.update { current ->
-        current.copy(latencies = current.latencies + results.associateBy { it.nodeId })
+    fun recordLatencies(results: List<LatencyResult>) {
+        if (results.isEmpty()) return
+        store.update { current ->
+            val merged = LinkedHashMap<String, LatencyResult>(current.latencies.size + results.size)
+            merged.putAll(current.latencies)
+            for (result in results) {
+                merged[result.nodeId] = result
+            }
+            current.copy(latencies = merged)
+        }
     }
 
-    fun clearLatencies() = store.update { it.copy(latencies = emptyMap()) }
+    fun clearLatencies() = updateUrgent { it.copy(latencies = emptyMap()) }
 
     // ------------------------------------------------------------------ DNS
 
-    fun addDnsProfiles(profiles: List<DnsProfile>) = store.update { current ->
+    fun addDnsProfiles(profiles: List<DnsProfile>) = updateUrgent { current ->
         val merged = current.dnsProfiles.toMutableList()
         profiles.forEach { profile ->
             val index = merged.indexOfFirst { it.id == profile.id }
@@ -433,7 +451,7 @@ class ProfileRepository(
         )
     }
 
-    fun removeDnsProfile(id: String) = store.update { current ->
+    fun removeDnsProfile(id: String) = updateUrgent { current ->
         current.copy(
             dnsProfiles = current.dnsProfiles.filterNot { it.id == id },
             selectedDnsId = current.selectedDnsId?.takeIf { it != id },
@@ -441,7 +459,7 @@ class ProfileRepository(
     }
 
     /** Null switches back to the resolver configured in settings. */
-    fun selectDnsProfile(id: String?) = store.update { it.copy(selectedDnsId = id) }
+    fun selectDnsProfile(id: String?) = updateUrgent { it.copy(selectedDnsId = id) }
 
     /**
      * The routing and DNS [node]'s provider wrote for it, or null when it came from a provider that
@@ -462,6 +480,7 @@ class ProfileRepository(
     private companion object {
         /** Id the removed sample set was written under; see [dropDemoContent]. */
         const val DEMO_SUBSCRIPTION_ID = "demo-subscription"
+        const val LATENCY_SAVE_DEBOUNCE_MILLIS = 750L
     }
 }
 

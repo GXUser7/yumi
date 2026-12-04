@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -237,6 +238,7 @@ object XrayCore : TunnelBridge {
         onResult: (nodeId: String, millis: Int?) -> Unit,
     ) {
         if (nodes.isEmpty()) return
+        coroutineContext.ensureActive()
         val supported = ArrayList<ProxyNode>(nodes.size)
         for (node in nodes) {
             if (XrayConfigFactory.unsupported(node) == null) {
@@ -251,12 +253,23 @@ object XrayCore : TunnelBridge {
             return
         }
 
-        val configJson = XrayConfigFactory.buildProbeConfig(supported, settings)
-        val tagToNodeId = supported.associate { XrayConfigFactory.nodeTag(it.id) to it.id }
-        val tags = tagToNodeId.keys.joinToString(" ")
         val probeUrl = settings.probeUrl.takeIf(ProbeTargets::isValidProbeUrl) ?: ProbeTargets.DEFAULT_URL
 
         withContext(Dispatchers.IO) {
+            coroutineContext.ensureActive()
+            val configJson = XrayConfigFactory.buildProbeConfig(supported, settings)
+            val tagToNodeId = HashMap<String, String>(supported.size * 2)
+            val tagsBuilder = StringBuilder(supported.size * 24)
+            for (node in supported) {
+                val tag = XrayConfigFactory.nodeTag(node.id)
+                if (tagToNodeId.put(tag, node.id) == null) {
+                    if (tagsBuilder.isNotEmpty()) tagsBuilder.append(' ')
+                    tagsBuilder.append(tag)
+                }
+            }
+            val tags = tagsBuilder.toString()
+            coroutineContext.ensureActive()
+
             val reported = ConcurrentHashMap.newKeySet<String>(supported.size)
             val session = runCatching {
                 Yumi.startProbe(
@@ -274,8 +287,10 @@ object XrayCore : TunnelBridge {
                 )
             }.getOrElse { error ->
                 Log.w(TAG, "startProbe failed: ${error.message}")
-                supported.forEach { node ->
-                    if (reported.add(node.id)) onResult(node.id, null)
+                if (isActive) {
+                    supported.forEach { node ->
+                        if (reported.add(node.id)) onResult(node.id, null)
+                    }
                 }
                 return@withContext
             }
@@ -286,8 +301,14 @@ object XrayCore : TunnelBridge {
                 }
             }
             try {
+                if (!isActive) {
+                    runCatching { session.cancel() }
+                }
                 session.await()
             } finally {
+                if (!isActive) {
+                    runCatching { session.cancel() }
+                }
                 cancelHandle?.dispose()
             }
 

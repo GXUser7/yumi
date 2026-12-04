@@ -2,6 +2,8 @@ package yumi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
+	xerrors "github.com/xtls/xray-core/common/errors"
 	v2net "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
 	cserial "github.com/xtls/xray-core/common/serial"
@@ -22,18 +25,24 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns/localdns"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const (
-	defaultProbeURL          = "http://cp.cloudflare.com/generate_204"
-	defaultProbeTimeout      = 5 * time.Second
-	minProbeTimeout          = 500 * time.Millisecond
-	defaultProbeConcurrency  = 12
-	maxProbeConcurrencyLimit = 32
+	defaultProbeURL         = "http://cp.cloudflare.com/generate_204"
+	defaultProbeTimeout     = 5 * time.Second
+	minProbeTimeout         = 500 * time.Millisecond
+	defaultProbeConcurrency = 32
+	// Android's baseline RLIMIT_NOFILE is 1024; capping probe workers at 64 keeps transient
+	// sockets well below the FD limit (including alongside an active VPN tunnel) while avoiding
+	// mobile CGNAT SYN drops and CPU handshake contention that would skew measured RTT.
+	maxProbeConcurrencyLimit = 64
 )
 
 // yumiCompositeObm routes internet.DialSystem dialerProxy lookups for both active probe runs
@@ -187,15 +196,21 @@ type ProbeCallback interface {
 
 // ProbeSession controls a running StartProbe sweep.
 type ProbeSession struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancelOnce sync.Once
+	cancelFn   func()
+	done       chan struct{}
 }
 
 // Cancel stops an in-flight probe sweep and suppresses further callbacks.
 func (s *ProbeSession) Cancel() {
-	if s != nil && s.cancel != nil {
-		s.cancel()
+	if s == nil {
+		return
 	}
+	s.cancelOnce.Do(func() {
+		if s.cancelFn != nil {
+			s.cancelFn()
+		}
+	})
 }
 
 // Await blocks until all active probe workers and cleanup finish.
@@ -208,6 +223,25 @@ func (s *ProbeSession) Await() {
 type supportProbeHandler struct {
 	tag     string
 	handler outbound.Handler
+}
+
+type probeJSONDocument struct {
+	Outbounds []conf.OutboundDetourConfig `json:"outbounds"`
+}
+
+// parseProbeOutbounds decodes only the top-level "outbounds" array using standard RFC 8259 JSON,
+// avoiding Xray's byte-by-byte comment stripper and TeeReader on large (500+ server) documents.
+// Falls back to Xray's permissive decoder if the input contains JSONC/JSON5 comments.
+func parseProbeOutbounds(configJSON string) ([]conf.OutboundDetourConfig, error) {
+	var doc probeJSONDocument
+	if err := json.Unmarshal([]byte(configJSON), &doc); err == nil {
+		return doc.Outbounds, nil
+	}
+	jsonCfg, err := serial.DecodeJSONConfig(strings.NewReader(configJSON))
+	if err != nil {
+		return nil, err
+	}
+	return jsonCfg.OutboundConfigs, nil
 }
 
 // StartProbe measures each requested outbound tag inside configJSON using ephemeral handlers on an
@@ -226,14 +260,8 @@ func StartProbe(
 		return nil, err
 	}
 
-	cfg, err := serial.LoadJSONConfig(strings.NewReader(configJSON))
+	rawOutbounds, err := parseProbeOutbounds(configJSON)
 	if err != nil {
-		return nil, err
-	}
-	if err := rewriteGrpcOutbounds(cfg); err != nil {
-		return nil, err
-	}
-	if err := rewriteHysteriaProbeOutbounds(cfg); err != nil {
 		return nil, err
 	}
 
@@ -250,12 +278,17 @@ func StartProbe(
 	if len(wanted) == 0 {
 		done := make(chan struct{})
 		close(done)
-		return &ProbeSession{cancel: func() {}, done: done}, nil
+		return &ProbeSession{done: done}, nil
 	}
 
 	probeURL = strings.TrimSpace(probeURL)
 	if probeURL == "" {
 		probeURL = defaultProbeURL
+	}
+	reqTemplate, _ := http.NewRequest(http.MethodGet, probeURL, nil)
+	if reqTemplate != nil {
+		reqTemplate.Header.Set("User-Agent", "Yumi")
+		reqTemplate.Header.Set("Connection", "close")
 	}
 
 	timeout := time.Duration(timeoutMillis) * time.Millisecond
@@ -275,14 +308,12 @@ func StartProbe(
 	}
 
 	runPrefix := fmt.Sprintf("probe-%d-", probeRunSeq.Add(1))
-	targetConfigs := make(map[string]*core.OutboundHandlerConfig, len(wanted))
-	supportConfigs := make([]*core.OutboundHandlerConfig, 0, 4)
+	targetConfigs := make(map[string]*conf.OutboundDetourConfig, len(wanted))
+	supportConfigs := make([]*conf.OutboundDetourConfig, 0, 4)
 
-	for _, ob := range cfg.GetOutbound() {
-		if ob == nil {
-			continue
-		}
-		origTag := ob.GetTag()
+	for i := range rawOutbounds {
+		ob := &rawOutbounds[i]
+		origTag := ob.Tag
 		if origTag != "" && wantedSet[origTag] {
 			if _, exists := targetConfigs[origTag]; !exists {
 				targetConfigs[origTag] = ob
@@ -294,11 +325,18 @@ func StartProbe(
 
 	supportTagMap := make(map[string]string, len(supportConfigs))
 	supportHandlers := make([]supportProbeHandler, 0, len(supportConfigs))
-	for _, ob := range supportConfigs {
-		origTag := ob.GetTag()
+	for _, rawOb := range supportConfigs {
+		origTag := rawOb.Tag
+		pbOb, err := rawOb.Build()
+		if err != nil {
+			continue
+		}
+		if err := prepareProbeOutboundConfig(pbOb, nil); err != nil {
+			continue
+		}
 		prefixedTag := runPrefix + origTag
-		ob.Tag = prefixedTag
-		rawObj, err := core.CreateObject(host, ob)
+		pbOb.Tag = prefixedTag
+		rawObj, err := core.CreateObject(host, pbOb)
 		if err != nil {
 			continue
 		}
@@ -316,12 +354,6 @@ func StartProbe(
 			tag:     prefixedTag,
 			handler: h,
 		})
-	}
-
-	if len(supportTagMap) > 0 {
-		for _, ob := range targetConfigs {
-			rewriteProbeDialerProxy(ob, supportTagMap)
-		}
 	}
 
 	probeCtx, probeCancel := context.WithCancel(context.Background())
@@ -342,12 +374,33 @@ func StartProbe(
 				if probeCtx.Err() != nil {
 					return
 				}
-				obCfg := targetConfigs[tag]
-				if obCfg == nil {
+				rawCfg := targetConfigs[tag]
+				if rawCfg == nil {
 					if probeCtx.Err() == nil && cb != nil {
 						cb.OnResult(tag, -1)
 					}
 					continue
+				}
+
+				// Build each target outbound lazily inside its worker so probing begins
+				// immediately on 500+ node configs and cancelled sweeps skip unprobed tail nodes.
+				obCfg, err := rawCfg.Build()
+				if err != nil {
+					if probeCtx.Err() == nil && cb != nil {
+						cb.OnResult(tag, -1)
+					}
+					continue
+				}
+				if needsProbeSenderRewrite(rawCfg, supportTagMap) {
+					if err := prepareProbeOutboundConfig(obCfg, supportTagMap); err != nil {
+						if probeCtx.Err() == nil && cb != nil {
+							cb.OnResult(tag, -1)
+						}
+						continue
+					}
+				}
+				if probeCtx.Err() != nil {
+					return
 				}
 
 				rawObj, err := core.CreateObject(host, obCfg)
@@ -364,16 +417,22 @@ func StartProbe(
 					}
 					continue
 				}
+				isWireGuard := strings.EqualFold(rawCfg.Protocol, "wireguard")
 				if err := h.Start(); err != nil {
-					_ = h.Close()
+					closeProbeHandler(h, isWireGuard, probeCtx.Err() != nil)
 					if probeCtx.Err() == nil && cb != nil {
 						cb.OnResult(tag, -1)
 					}
 					continue
 				}
+				if probeCtx.Err() != nil {
+					closeProbeHandler(h, isWireGuard, true)
+					return
+				}
 
-				delay := measureHandler(probeCtx, h, tag, probeURL, timeout)
-				_ = h.Close()
+				muxEnabled := rawCfg.MuxSettings != nil && rawCfg.MuxSettings.Enabled
+				delay := measureHandler(probeCtx, h, tag, reqTemplate, timeout, muxEnabled)
+				closeProbeHandler(h, isWireGuard, probeCtx.Err() != nil)
 
 				if probeCtx.Err() == nil && cb != nil {
 					cb.OnResult(tag, int(delay))
@@ -394,47 +453,201 @@ func StartProbe(
 	}()
 
 	return &ProbeSession{
-		cancel: probeCancel,
-		done:   done,
+		cancelFn: func() {
+			probeCancel()
+			// Tear down in-flight gRPC probe ClientConns immediately rather than waiting for
+			// workers to unwind; Await() still performs a final sweep after wg.Wait().
+			go closeGrpcConnsForGenCtx(probeCtx)
+		},
+		done: done,
 	}, nil
 }
 
-func rewriteProbeDialerProxy(ob *core.OutboundHandlerConfig, supportTagMap map[string]string) {
-	if ob == nil || ob.SenderSettings == nil {
+func closeProbeHandler(h outbound.Handler, isWireGuard bool, cancelled bool) {
+	if h == nil {
 		return
+	}
+	// WireGuard's Handler.Close acquires h.mu, which h.init holds during an un-cancellable
+	// localdns lookup. Close asynchronously on cancellation so Await() returns promptly while
+	// still closing synchronously during normal sweeps to bound gVisor netstack memory.
+	if cancelled && isWireGuard {
+		go func() { _ = h.Close() }()
+		return
+	}
+	_ = h.Close()
+}
+
+func isTransportName(p *conf.TransportProtocol, name string) bool {
+	return p != nil && strings.EqualFold(string(*p), name)
+}
+
+func needsProbeSenderRewrite(raw *conf.OutboundDetourConfig, supportTagMap map[string]string) bool {
+	if raw == nil {
+		return false
+	}
+	if strings.EqualFold(raw.Protocol, "hysteria") {
+		return true
+	}
+	if len(supportTagMap) > 0 && raw.ProxySettings != nil && raw.ProxySettings.Tag != "" {
+		return true
+	}
+	ss := raw.StreamSetting
+	if ss == nil {
+		return false
+	}
+	if ss.GRPCSettings != nil || ss.HysteriaSettings != nil {
+		return true
+	}
+	if isTransportName(ss.Network, "grpc") || isTransportName(ss.Method, "grpc") ||
+		isTransportName(ss.Network, "hysteria") || isTransportName(ss.Method, "hysteria") {
+		return true
+	}
+	if len(supportTagMap) > 0 && ss.SocketSettings != nil && ss.SocketSettings.DialerProxy != "" {
+		return true
+	}
+	return false
+}
+
+// prepareProbeOutboundConfig rewrites gRPC, Hysteria2, and dialerProxy references in a single
+// SenderSettings protobuf round-trip instead of three separate passes.
+func prepareProbeOutboundConfig(ob *core.OutboundHandlerConfig, supportTagMap map[string]string) error {
+	if ob == nil || ob.SenderSettings == nil {
+		return nil
 	}
 	msg, err := ob.SenderSettings.GetInstance()
 	if err != nil {
-		return
+		return err
 	}
 	senderCfg, ok := msg.(*proxyman.SenderConfig)
-	if !ok || senderCfg == nil || senderCfg.StreamSettings == nil || senderCfg.StreamSettings.SocketSettings == nil {
-		return
+	if !ok || senderCfg == nil || senderCfg.StreamSettings == nil {
+		return nil
 	}
-	dp := senderCfg.StreamSettings.SocketSettings.DialerProxy
-	if mapped, found := supportTagMap[dp]; found {
-		senderCfg.StreamSettings.SocketSettings.DialerProxy = mapped
+	changed := false
+	switch senderCfg.StreamSettings.ProtocolName {
+	case "grpc":
+		senderCfg.StreamSettings.ProtocolName = yumiGrpcProtocolName
+		changed = true
+	case "hysteria":
+		senderCfg.StreamSettings.ProtocolName = yumiHysteriaProbeProtocolName
+		changed = true
+	}
+	for _, ts := range senderCfg.StreamSettings.TransportSettings {
+		if ts == nil {
+			continue
+		}
+		switch ts.ProtocolName {
+		case "grpc":
+			ts.ProtocolName = yumiGrpcProtocolName
+			changed = true
+		case "hysteria":
+			ts.ProtocolName = yumiHysteriaProbeProtocolName
+			changed = true
+		}
+	}
+	if len(supportTagMap) > 0 && senderCfg.StreamSettings.SocketSettings != nil {
+		dp := senderCfg.StreamSettings.SocketSettings.DialerProxy
+		if mapped, found := supportTagMap[dp]; found {
+			senderCfg.StreamSettings.SocketSettings.DialerProxy = mapped
+			changed = true
+		}
+	}
+	if changed {
 		ob.SenderSettings = cserial.ToTypedMessage(senderCfg)
 	}
+	return nil
+}
+
+// failFastProbeDialer aborts a probe after the first outbound dial failure instead of letting
+// Xray's uncancellable retry.ExponentialBackoff(5, 200) sleep 2.0s (or 1.0s) per dead server.
+type failFastProbeDialer struct {
+	internet.Dialer
+	ps     *probeCallState
+	failed atomic.Bool
+}
+
+func (d *failFastProbeDialer) Dial(ctx context.Context, dest v2net.Destination) (stat.Connection, error) {
+	if d.failed.Load() {
+		return nil, context.Canceled
+	}
+	if err := d.ps.err(); err != nil {
+		d.failed.Store(true)
+		return nil, err
+	}
+	conn, err := d.Dialer.Dial(ctx, dest)
+	if err != nil {
+		if d.failed.CompareAndSwap(false, true) {
+			d.ps.failFast()
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+func dispatchProbeHandler(
+	ctx context.Context,
+	handler outbound.Handler,
+	link *transport.Link,
+	ps *probeCallState,
+	muxEnabled bool,
+) {
+	if !muxEnabled {
+		if getter, ok := handler.(proxy.GetOutbound); ok {
+			if dialer, ok := handler.(internet.Dialer); ok {
+				if out := getter.GetOutbound(); out != nil {
+					ff := &failFastProbeDialer{
+						Dialer: dialer,
+						ps:     ps,
+					}
+					err := out.Process(ctx, link, ff)
+					var errC error
+					if err != nil {
+						errC = xerrors.Cause(err)
+						if errors.Is(errC, io.EOF) || errors.Is(errC, io.ErrClosedPipe) || errors.Is(errC, context.Canceled) {
+							err = nil
+						}
+					}
+					if err != nil {
+						common.Interrupt(link.Writer)
+					} else if errC != nil && errors.Is(errC, io.ErrClosedPipe) {
+						common.Interrupt(link.Writer)
+					} else {
+						common.Close(link.Writer)
+					}
+					common.Interrupt(link.Reader)
+					return
+				}
+			}
+		}
+	}
+	handler.Dispatch(ctx, link)
 }
 
 func measureHandler(
 	probeCtx context.Context,
 	handler outbound.Handler,
 	tag string,
-	probeURL string,
+	reqTemplate *http.Request,
 	timeout time.Duration,
+	muxEnabled bool,
 ) int64 {
+	if reqTemplate == nil || probeCtx.Err() != nil {
+		return -1
+	}
 	reqCtx, cancel := context.WithTimeout(probeCtx, timeout)
-	defer cancel()
-
-	var connsMu sync.Mutex
-	var conns []*deadlineConn
+	ps := newProbeCallState(reqCtx, cancel)
+	stopClose := context.AfterFunc(reqCtx, ps.closeAll)
+	defer func() {
+		stopClose()
+		ps.closeAll()
+	}()
 
 	client := &http.Client{
 		Transport: &http.Transport{
 			Proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
 			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+				if err := ps.err(); err != nil {
+					return nil, err
+				}
 				dest, err := v2net.ParseDestination(network + ":" + addr)
 				if err != nil {
 					return nil, err
@@ -443,6 +656,7 @@ func measureHandler(
 				content := &session.Content{SkipDNSResolve: true}
 				dispatchCtx := session.ContextWithContent(connCtx, content)
 				dispatchCtx = withMeasureProbeCtx(dispatchCtx)
+				dispatchCtx = withProbeCallState(dispatchCtx, ps)
 				dispatchCtx = withGenCtxValue(dispatchCtx, probeCtx)
 				dispatchCtx = session.ContextWithOutbounds(dispatchCtx, []*session.Outbound{{
 					Target:         dest,
@@ -453,51 +667,49 @@ func measureHandler(
 				opts := pipe.OptionsFromContext(dispatchCtx)
 				ur, uw := pipe.New(opts...)
 				dr, dw := pipe.New(opts...)
-				go handler.Dispatch(dispatchCtx, &transport.Link{Reader: ur, Writer: dw})
+				go dispatchProbeHandler(dispatchCtx, handler, &transport.Link{Reader: ur, Writer: dw}, ps, muxEnabled)
 				raw := cnc.NewConnection(
 					cnc.ConnectionInputMulti(uw),
 					cnc.ConnectionOutputMulti(dr),
 					cnc.ConnectionOnClose(common.ChainedClosable{uw, dw}),
 				)
 				dc := newDeadlineConn(raw, connCancel, timeout, timeout)
-				connsMu.Lock()
-				conns = append(conns, dc)
-				connsMu.Unlock()
+				if !ps.trackCloser(dc) {
+					_ = dc.Close()
+					if err := ps.err(); err != nil {
+						return nil, err
+					}
+					return nil, context.Canceled
+				}
 				return dc, nil
 			},
 			TLSHandshakeTimeout:   timeout,
 			ResponseHeaderTimeout: timeout,
 			DisableKeepAlives:     true,
+			DisableCompression:    true,
+			MaxIdleConns:          -1,
+			ReadBufferSize:        2048,
+			WriteBufferSize:       1024,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Timeout:       timeout,
 	}
-	defer func() {
-		client.CloseIdleConnections()
-		connsMu.Lock()
-		for _, dc := range conns {
-			_ = dc.Close()
-		}
-		connsMu.Unlock()
-	}()
+	defer client.CloseIdleConnections()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
-	if err != nil {
-		return -1
-	}
-	req.Header.Set("User-Agent", "Yumi")
-	req.Header.Set("Connection", "close")
+	req := reqTemplate.Clone(reqCtx)
 
 	started := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return -1
 	}
+	elapsed := time.Since(started).Milliseconds()
 	if resp.Body != nil {
-		_, _ = io.CopyN(io.Discard, resp.Body, 8192)
+		if resp.StatusCode != http.StatusNoContent && resp.ContentLength != 0 {
+			_, _ = io.CopyN(io.Discard, resp.Body, 8192)
+		}
 		_ = resp.Body.Close()
 	}
-	elapsed := time.Since(started).Milliseconds()
 	if elapsed <= 0 {
 		elapsed = 1
 	}

@@ -5,8 +5,7 @@ import android.content.Context
 import android.content.Intent
 import com.mydrop.vpn.MyDropApplication
 import com.mydrop.vpn.shared.R
-import com.mydrop.vpn.data.ConnectOutcome
-import kotlinx.coroutines.launch
+import com.mydrop.vpn.data.ConnectPreflight
 
 /**
  * Raises the tunnel after a reboot, when the user has asked for it.
@@ -21,29 +20,22 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action !in BOOT_ACTIONS) return
 
         val container = (context.applicationContext as? MyDropApplication)?.container ?: return
-        if (!container.settings.value.autoConnectOnBoot) return
-
-        // Reading the profile and, when the fastest server is wanted, probing servers both take
-        // longer than a receiver may hold the main thread for.
-        val pending = goAsync()
-        container.applicationScope.launch {
-            try {
-                when (val outcome = container.tunnelLauncher.connect()) {
-                    is ConnectOutcome.Started ->
-                        container.logs.info(R.string.log_boot_connected, outcome.node.name)
-
-                    // Nothing here can show the system consent dialog, and asking for it out of a
-                    // boot broadcast would be a dialog over whatever the user is actually doing.
-                    is ConnectOutcome.NeedsConsent ->
-                        container.logs.warn(R.string.log_boot_no_permission)
-
-                    is ConnectOutcome.Rejected ->
-                        container.logs.warn(R.string.log_boot_rejected, outcome.reason)
+        handleBootConnect(
+            autoConnectOnBoot = container.settings.value.autoConnectOnBoot,
+            preflight = container.tunnelLauncher::preflightConnect,
+            startConnectService = {
+                // Start the foreground service synchronously while the BOOT_COMPLETED broadcast
+                // still holds its FGS-start exemption. Fastest-server probing and config building
+                // then run inside MyDropVpnService after startForeground() is already satisfied.
+                runCatching {
+                    MyDropVpnService.connect(context, MyDropVpnService.ConnectSource.Boot)
                 }
-            } finally {
-                pending.finish()
-            }
-        }
+            },
+            // Nothing here can show the system consent dialog, and asking for it out of a
+            // boot broadcast would be a dialog over whatever the user is actually doing.
+            onNeedsConsent = { container.logs.warn(R.string.log_boot_no_permission) },
+            onRejected = { reason -> container.logs.warn(R.string.log_boot_rejected, reason) },
+        )
     }
 
     private companion object {
@@ -53,5 +45,44 @@ class BootReceiver : BroadcastReceiver() {
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON",
         )
+    }
+}
+
+internal enum class BootConnectResult {
+    Disabled,
+    StartedConnectService,
+    NeedsConsent,
+    Rejected,
+}
+
+internal fun handleBootConnect(
+    autoConnectOnBoot: Boolean,
+    preflight: () -> ConnectPreflight,
+    startConnectService: () -> Result<Unit>,
+    onNeedsConsent: () -> Unit,
+    onRejected: (String) -> Unit,
+): BootConnectResult {
+    if (!autoConnectOnBoot) return BootConnectResult.Disabled
+    return when (val check = preflight()) {
+        ConnectPreflight.Ready -> {
+            val started = startConnectService()
+            if (started.isSuccess) {
+                BootConnectResult.StartedConnectService
+            } else {
+                val error = started.exceptionOrNull()
+                onRejected(error?.message ?: error?.javaClass?.simpleName.orEmpty())
+                BootConnectResult.Rejected
+            }
+        }
+
+        ConnectPreflight.NeedsConsent -> {
+            onNeedsConsent()
+            BootConnectResult.NeedsConsent
+        }
+
+        is ConnectPreflight.Rejected -> {
+            onRejected(check.reason)
+            BootConnectResult.Rejected
+        }
     }
 }

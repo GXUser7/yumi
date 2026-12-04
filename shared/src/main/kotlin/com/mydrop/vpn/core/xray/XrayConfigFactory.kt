@@ -94,6 +94,8 @@ object XrayConfigFactory {
     fun nodeTag(nodeId: String): String = NODE_TAG_PREFIX + nodeId
 
     private val json = Json { prettyPrint = true }
+    private val compactJson = Json
+    private val directOnlyDialerProxyTags = setOf(DIRECT_TAG)
 
     /**
      * A built configuration and the things the caller cannot read back out of the JSON.
@@ -219,9 +221,19 @@ object XrayConfigFactory {
      * `uTLS`, `fragment`, and transport settings.
      */
     fun buildProbeConfig(nodes: List<ProxyNode>, settings: AppSettings): String {
-        val usable = nodes.filter { unsupported(it) == null }.distinctBy { it.id }
+        val seenIds = HashSet<String>(nodes.size * 2)
+        val usable = ArrayList<ProxyNode>(nodes.size)
+        for (node in nodes) {
+            if (unsupported(node) == null && seenIds.add(node.id)) {
+                usable.add(node)
+            }
+        }
         val (resolvedFragments, fragmentTags) = resolveFragments(usable, settings)
-        val allowedDialerProxyTags = fragmentTags.values.toSet() + DIRECT_TAG
+        val allowedDialerProxyTags = if (fragmentTags.isEmpty()) {
+            directOnlyDialerProxyTags
+        } else {
+            fragmentTags.values.toSet() + DIRECT_TAG
+        }
 
         val config = buildJsonObject {
             putJsonArray("outbounds") {
@@ -239,7 +251,8 @@ object XrayConfigFactory {
                 }
             }
         }
-        return json.encodeToString(JsonObject.serializer(), config)
+        // Compact JSON avoids 2-3x whitespace inflation across JNI and Go unmarshaling for 500-node sweeps.
+        return compactJson.encodeToString(JsonObject.serializer(), config)
     }
 
     /**

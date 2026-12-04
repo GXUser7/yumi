@@ -277,7 +277,10 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     private val uiNodesCache = VisibleNodesCache()
     private val serversNodesCache = VisibleNodesCache()
     private val serverQuery = MutableStateFlow("")
-    private val pingCoordinator = FilteredPingCoordinator(viewModelScope, container.profiles::recordLatency)
+    private val pingCoordinator = FilteredPingCoordinator.batched(
+        scope = viewModelScope,
+        recordLatencies = container.profiles::recordLatencies,
+    )
     private val transientState = combine(
         transient,
         container.subscriptionRefresher.running,

@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns/localdns"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport/internet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 )
 
@@ -109,6 +111,11 @@ func startXrayTestServer(t *testing.T, configJSON string) *core.Instance {
 	inst, err := core.New(cfg)
 	if err != nil {
 		t.Fatalf("core.New server: %v", err)
+	}
+	// core.New resets xray-core's global system dialer obm to the test server's manager;
+	// restore compositeObm so subsequent StartProbe dialerProxy lookups route to probe handlers.
+	if probeHost.Load() != nil && !IsRunning() {
+		internet.InitSystemDialer(localdns.New(), compositeObm)
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
@@ -653,3 +660,665 @@ func TestStartProbeCoexistsWithLiveCore(t *testing.T) {
 		}
 	})
 }
+
+func TestStartProbeDeadServerFailFast(t *testing.T) {
+	_ = Stop()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	probeURL := srv.URL + "/generate_204"
+
+	deadPort := freeTCPPort(t)
+	vlessUUID := "11111111-2222-3333-4444-555555555555"
+	probeCfg := fmt.Sprintf(`{
+		"outbounds": [
+			{
+				"tag": "dead-tcp",
+				"protocol": "vless",
+				"settings": {
+					"vnext": [{
+						"address": "127.0.0.1",
+						"port": %d,
+						"users": [{"id": "%s", "encryption": "none"}]
+					}]
+				}
+			},
+			{
+				"tag": "dead-frag",
+				"protocol": "vless",
+				"settings": {
+					"vnext": [{
+						"address": "127.0.0.1",
+						"port": %d,
+						"users": [{"id": "%s", "encryption": "none"}]
+					}]
+				},
+				"streamSettings": {"sockopt": {"dialerProxy": "fragment"}}
+			},
+			{
+				"tag": "fragment",
+				"protocol": "freedom",
+				"settings": {
+					"domainStrategy": "AsIs",
+					"fragment": {"packets": "1-3", "length": "10-20", "interval": "1-2"}
+				}
+			}
+		]
+	}`, deadPort, vlessUUID, deadPort, vlessUUID)
+
+	rec := newProbeCallbackRecorder()
+	start := time.Now()
+	sess, err := StartProbe(probeCfg, "dead-tcp dead-frag", probeURL, 5000, 2, rec)
+	if err != nil {
+		t.Fatalf("StartProbe(dead): %v", err)
+	}
+	sess.Await()
+	elapsed := time.Since(start)
+
+	got := rec.snapshot()
+	if got["dead-tcp"] != -1 || got["dead-frag"] != -1 {
+		t.Fatalf("expected both dead outbounds to return -1, got %v", got)
+	}
+	// Without fail-fast, Xray's retry.ExponentialBackoff(5, 200) / (5, 100) sleeps 1-2s per dead
+	// outbound even on immediate ECONNREFUSED.
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("dead probes should fail fast instead of waiting on ExponentialBackoff, took %v", elapsed)
+	}
+}
+
+func TestStartProbeFastCancelOnStalledProtocols(t *testing.T) {
+	_ = Stop()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	probeURL := srv.URL + "/generate_204"
+
+	// Fast working VLESS server to signal when the sweep is actively running.
+	vlessPort := freeTCPPort(t)
+	vlessUUID := "22222222-3333-4444-5555-666666666666"
+	serverCfg := fmt.Sprintf(`{
+		"log": {"loglevel": "none"},
+		"inbounds": [{
+			"tag": "in-vless",
+			"listen": "127.0.0.1",
+			"port": %d,
+			"protocol": "vless",
+			"settings": {
+				"clients": [{"id": "%s"}],
+				"decryption": "none"
+			}
+		}],
+		"outbounds": [{
+			"tag": "direct",
+			"protocol": "freedom",
+			"settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
+		}]
+	}`, vlessPort, vlessUUID)
+	startXrayTestServer(t, serverCfg)
+
+	// Black-hole TCP listener that accepts connections and holds them silently.
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp stall: %v", err)
+	}
+	defer stallLn.Close()
+	var acceptedTCP atomic.Int32
+	var heldMu sync.Mutex
+	var held []net.Conn
+	go func() {
+		for {
+			c, err := stallLn.Accept()
+			if err != nil {
+				return
+			}
+			acceptedTCP.Add(1)
+			heldMu.Lock()
+			held = append(held, c)
+			heldMu.Unlock()
+		}
+	}()
+	defer func() {
+		heldMu.Lock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+		heldMu.Unlock()
+	}()
+	stallTCPPort := stallLn.Addr().(*net.TCPAddr).Port
+
+	// Black-hole UDP listener for stalled Hysteria2 QUIC handshakes.
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp stall: %v", err)
+	}
+	defer udpConn.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := udpConn.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	stallUDPPort := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+	_, _, certHash := generatePinnedSelfSignedCert(t, "stall.test.local")
+
+	probeDoc := map[string]any{
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "proxy-ok",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    vlessPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+			},
+			map[string]any{
+				"tag":      "stall-tcp",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    stallTCPPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+			},
+			map[string]any{
+				"tag":      "stall-frag",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    stallTCPPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+				"streamSettings": map[string]any{
+					"sockopt": map[string]any{"dialerProxy": "fragment"},
+				},
+			},
+			map[string]any{
+				"tag":      "stall-grpc",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    stallTCPPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+				"streamSettings": map[string]any{
+					"network":      "grpc",
+					"security":     "none",
+					"grpcSettings": map[string]any{"serviceName": "svc", "authority": "stall.test.local"},
+				},
+			},
+			map[string]any{
+				"tag":      "stall-xhttp",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    stallTCPPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+				"streamSettings": map[string]any{
+					"network":       "xhttp",
+					"security":      "none",
+					"xhttpSettings": map[string]any{"path": "/xhttp", "mode": "stream-one"},
+				},
+			},
+			map[string]any{
+				"tag":      "stall-hy2",
+				"protocol": "hysteria",
+				"settings": map[string]any{
+					"version": 2,
+					"address": "127.0.0.1",
+					"port":    stallUDPPort,
+				},
+				"streamSettings": map[string]any{
+					"network":  "hysteria",
+					"security": "tls",
+					"tlsSettings": map[string]any{
+						"serverName":           "stall.test.local",
+						"pinnedPeerCertSha256": certHash,
+					},
+					"hysteriaSettings": map[string]any{
+						"version": 2,
+						"auth":    "secret",
+					},
+				},
+			},
+			map[string]any{
+				"tag":      "fragment",
+				"protocol": "freedom",
+				"settings": map[string]any{
+					"domainStrategy": "AsIs",
+					"fragment":       map[string]any{"packets": "1-3", "length": "10-20", "interval": "1-2"},
+				},
+			},
+		},
+	}
+	probeBytes, err := json.Marshal(probeDoc)
+	if err != nil {
+		t.Fatalf("marshal stalled probe config: %v", err)
+	}
+
+	rec := newProbeCallbackRecorder()
+	tags := "proxy-ok stall-tcp stall-frag stall-grpc stall-xhttp stall-hy2"
+	sess, err := StartProbe(string(probeBytes), tags, probeURL, 10000, 6, rec)
+	if err != nil {
+		t.Fatalf("StartProbe(stalled): %v", err)
+	}
+
+	select {
+	case first := <-rec.ch:
+		if first != "proxy-ok" {
+			t.Fatalf("expected proxy-ok first, got %q", first)
+		}
+	case <-time.After(3 * time.Second):
+		sess.Cancel()
+		sess.Await()
+		t.Fatal("timed out waiting for proxy-ok callback")
+	}
+
+	// Wait briefly until stalled TCP/gRPC/XHTTP/fragment dials have actually connected.
+	waitDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(waitDeadline) && acceptedTCP.Load() < 4 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancelStart := time.Now()
+	sess.Cancel()
+	sess.Await()
+	cancelElapsed := time.Since(cancelStart)
+
+	if cancelElapsed > 500*time.Millisecond {
+		t.Fatalf("Cancel()+Await() on stalled protocols took too long: %v", cancelElapsed)
+	}
+	if cnt := yumiGrpcConnCount(); cnt != 0 {
+		t.Fatalf("expected 0 active yumi-grpc ClientConns after cancelled probe, got %d", cnt)
+	}
+	got := rec.snapshot()
+	if got["proxy-ok"] <= 0 {
+		t.Fatalf("expected proxy-ok > 0 ms, got %v", got)
+	}
+	for _, stalledTag := range []string{"stall-tcp", "stall-frag", "stall-grpc", "stall-xhttp", "stall-hy2"} {
+		if _, leaked := got[stalledTag]; leaked {
+			t.Fatalf("expected cancelled %s not to emit late callback, got %v", stalledTag, got)
+		}
+	}
+}
+
+func TestStartProbeXhttpTLSWorkingAndCleanup(t *testing.T) {
+	_ = Stop()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	probeURL := srv.URL + "/generate_204"
+
+	certLines, keyLines, certHash := generatePinnedSelfSignedCert(t, "xhttp.test.local")
+	xhttpPort := freeTCPPort(t)
+	vlessUUID := "33333333-4444-5555-6666-777777777777"
+
+	serverDoc := map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "in-xhttp",
+				"listen":   "127.0.0.1",
+				"port":     xhttpPort,
+				"protocol": "vless",
+				"settings": map[string]any{
+					"clients":    []any{map[string]any{"id": vlessUUID}},
+					"decryption": "none",
+				},
+				"streamSettings": map[string]any{
+					"network":  "xhttp",
+					"security": "tls",
+					"tlsSettings": map[string]any{
+						"alpn": []string{"h2"},
+						"certificates": []any{
+							map[string]any{
+								"certificate": certLines,
+								"key":         keyLines,
+							},
+						},
+					},
+					"xhttpSettings": map[string]any{
+						"path": "/xhttp-probe",
+						"mode": "stream-one",
+					},
+				},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "direct",
+				"protocol": "freedom",
+				"settings": map[string]any{
+					"finalRules": []any{
+						map[string]any{"action": "allow", "ip": []string{"127.0.0.1/32"}},
+					},
+				},
+			},
+		},
+	}
+	serverBytes, err := json.Marshal(serverDoc)
+	if err != nil {
+		t.Fatalf("marshal xhttp server: %v", err)
+	}
+	startXrayTestServer(t, string(serverBytes))
+
+	probeDoc := map[string]any{
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "proxy-xhttp",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    xhttpPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+				"streamSettings": map[string]any{
+					"network":  "xhttp",
+					"security": "tls",
+					"tlsSettings": map[string]any{
+						"serverName":           "xhttp.test.local",
+						"alpn":                 []string{"h2"},
+						"pinnedPeerCertSha256": certHash,
+					},
+					"xhttpSettings": map[string]any{
+						"path": "/xhttp-probe",
+						"mode": "stream-one",
+					},
+				},
+			},
+		},
+	}
+	probeBytes, err := json.Marshal(probeDoc)
+	if err != nil {
+		t.Fatalf("marshal xhttp probe: %v", err)
+	}
+
+	rec := newProbeCallbackRecorder()
+	sess, err := StartProbe(string(probeBytes), "proxy-xhttp", probeURL, 3000, 1, rec)
+	if err != nil {
+		t.Fatalf("StartProbe(xhttp): %v", err)
+	}
+	sess.Await()
+
+	got := rec.snapshot()
+	if got["proxy-xhttp"] <= 0 {
+		t.Fatalf("expected proxy-xhttp > 0 ms over TLS/H2 XHTTP, got %v", got)
+	}
+}
+
+func TestStartProbe500OutboundsHighConcurrencyAndThroughput(t *testing.T) {
+	_ = Stop()
+
+	var inflight atomic.Int32
+	var maxInflight atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inflight.Add(1)
+		for {
+			prev := maxInflight.Load()
+			if cur <= prev || maxInflight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		inflight.Add(-1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	probeURL := srv.URL + "/generate_204"
+
+	vlessPort := freeTCPPort(t)
+	deadPort := freeTCPPort(t)
+	vlessUUID := "44444444-5555-6666-7777-888888888888"
+	serverCfg := fmt.Sprintf(`{
+		"log": {"loglevel": "none"},
+		"inbounds": [{
+			"tag": "in-vless",
+			"listen": "127.0.0.1",
+			"port": %d,
+			"protocol": "vless",
+			"settings": {
+				"clients": [{"id": "%s"}],
+				"decryption": "none"
+			}
+		}],
+		"outbounds": [{
+			"tag": "direct",
+			"protocol": "freedom",
+			"settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
+		}]
+	}`, vlessPort, vlessUUID)
+	startXrayTestServer(t, serverCfg)
+
+	const totalNodes = 500
+	outbounds := make([]any, 0, totalNodes+2)
+	tags := make([]string, 0, totalNodes)
+	expectedAlive := make(map[string]bool, totalNodes)
+
+	for i := 0; i < totalNodes; i++ {
+		tag := fmt.Sprintf("proxy-%03d", i)
+		tags = append(tags, tag)
+		switch {
+		case i == totalNodes-1:
+			// Deliberately invalid protocol settings on one outbound to verify fault isolation:
+			// the other 499 healthy/dead outbounds must still probe cleanly.
+			outbounds = append(outbounds, map[string]any{
+				"tag":      tag,
+				"protocol": "vless",
+				"settings": map[string]any{"vnext": []any{}},
+			})
+			expectedAlive[tag] = false
+		case i%5 == 0:
+			// Dead TCP outbound (100 of 500) — verifies fail-fast under load.
+			outbounds = append(outbounds, map[string]any{
+				"tag":      tag,
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    deadPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+			})
+			expectedAlive[tag] = false
+		case i%10 == 3:
+			// Working fragmented outbound (50 of 500).
+			outbounds = append(outbounds, map[string]any{
+				"tag":      tag,
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    vlessPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+				"streamSettings": map[string]any{
+					"sockopt": map[string]any{"dialerProxy": "fragment"},
+				},
+			})
+			expectedAlive[tag] = true
+		default:
+			// Working direct TCP VLESS outbound (349 of 500).
+			outbounds = append(outbounds, map[string]any{
+				"tag":      tag,
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    vlessPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+			})
+			expectedAlive[tag] = true
+		}
+	}
+	outbounds = append(outbounds,
+		map[string]any{
+			"tag":      "fragment",
+			"protocol": "freedom",
+			"settings": map[string]any{
+				"domainStrategy": "AsIs",
+				"fragment":       map[string]any{"packets": "1-3", "length": "10-20", "interval": "1-2"},
+			},
+		},
+		map[string]any{
+			"tag":      "direct",
+			"protocol": "freedom",
+			"settings": map[string]any{"domainStrategy": "AsIs"},
+		},
+	)
+
+	probeBytes, err := json.Marshal(map[string]any{"outbounds": outbounds})
+	if err != nil {
+		t.Fatalf("marshal 500-node probe config: %v", err)
+	}
+
+	rec := &probeCallbackRecorder{
+		results: make(map[string]int, totalNodes),
+		ch:      make(chan string, totalNodes),
+	}
+	start := time.Now()
+	sess, err := StartProbe(string(probeBytes), strings.Join(tags, " "), probeURL, 3000, 48, rec)
+	if err != nil {
+		t.Fatalf("StartProbe(500): %v", err)
+	}
+	sess.Await()
+	elapsed := time.Since(start)
+
+	got := rec.snapshot()
+	if len(got) != totalNodes {
+		t.Fatalf("expected %d results, got %d", totalNodes, len(got))
+	}
+	for tag, wantAlive := range expectedAlive {
+		delay, ok := got[tag]
+		if !ok {
+			t.Fatalf("missing result for %s", tag)
+		}
+		if wantAlive && delay <= 0 {
+			t.Fatalf("expected %s > 0 ms, got %d", tag, delay)
+		}
+		if !wantAlive && delay != -1 {
+			t.Fatalf("expected %s = -1, got %d", tag, delay)
+		}
+	}
+	if peak := maxInflight.Load(); peak <= 32 {
+		t.Fatalf("expected concurrency 48 to exceed old 32 cap, peak in-flight was %d", peak)
+	}
+	if elapsed > 6*time.Second {
+		t.Fatalf("500-node sweep took too long: %v (peak inflight=%d)", elapsed, maxInflight.Load())
+	}
+	t.Logf("500-outbound sweep (399 alive + 100 dead + 1 malformed) finished in %v (peak inflight=%d)", elapsed, maxInflight.Load())
+}
+
+func BenchmarkStartProbe500Outbounds(b *testing.B) {
+	_ = Stop()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	probeURL := srv.URL + "/generate_204"
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatalf("listen: %v", err)
+	}
+	vlessPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	vlessUUID := "55555555-6666-7777-8888-999999999999"
+	serverCfg := fmt.Sprintf(`{
+		"log": {"loglevel": "none"},
+		"inbounds": [{
+			"tag": "in-vless",
+			"listen": "127.0.0.1",
+			"port": %d,
+			"protocol": "vless",
+			"settings": {
+				"clients": [{"id": "%s"}],
+				"decryption": "none"
+			}
+		}],
+		"outbounds": [{
+			"tag": "direct",
+			"protocol": "freedom",
+			"settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
+		}]
+	}`, vlessPort, vlessUUID)
+	cfg, err := serial.LoadJSONConfig(strings.NewReader(serverCfg))
+	if err != nil {
+		b.Fatalf("LoadJSONConfig: %v", err)
+	}
+	inst, err := core.New(cfg)
+	if err != nil {
+		b.Fatalf("core.New: %v", err)
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		b.Fatalf("inst.Start: %v", err)
+	}
+	defer inst.Close()
+
+	const totalNodes = 500
+	outbounds := make([]any, 0, totalNodes)
+	tags := make([]string, 0, totalNodes)
+	for i := 0; i < totalNodes; i++ {
+		tag := fmt.Sprintf("proxy-%03d", i)
+		tags = append(tags, tag)
+		outbounds = append(outbounds, map[string]any{
+			"tag":      tag,
+			"protocol": "vless",
+			"settings": map[string]any{
+				"vnext": []any{map[string]any{
+					"address": "127.0.0.1",
+					"port":    vlessPort,
+					"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+				}},
+			},
+		})
+	}
+	probeBytes, err := json.Marshal(map[string]any{"outbounds": outbounds})
+	if err != nil {
+		b.Fatalf("marshal: %v", err)
+	}
+	probeJSON := string(probeBytes)
+	joinedTags := strings.Join(tags, " ")
+
+	noopCb := &noopProbeCallback{}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sess, err := StartProbe(probeJSON, joinedTags, probeURL, 3000, 48, noopCb)
+		if err != nil {
+			b.Fatalf("StartProbe: %v", err)
+		}
+		sess.Await()
+	}
+}
+
+type noopProbeCallback struct{}
+
+func (*noopProbeCallback) OnResult(string, int) {}

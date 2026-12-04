@@ -12,9 +12,8 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import com.mydrop.vpn.MyDropApplication
 import com.mydrop.vpn.core.model.VpnState
-import com.mydrop.vpn.data.ConnectOutcome
+import com.mydrop.vpn.data.ConnectPreflight
 import com.mydrop.vpn.shared.R
-import kotlinx.coroutines.launch
 
 /**
  * 1x1 home screen widget that shows tunnel status and toggles the VPN on tap.
@@ -34,36 +33,36 @@ class TunnelWidgetProvider : AppWidgetProvider() {
         if (intent.action != ACTION_TOGGLE) return
 
         val container = (context.applicationContext as? MyDropApplication)?.container ?: return
-        val current = MyDropVpnService.state.value
-        when (toggleActionFor(current)) {
-            ToggleAction.Ignore -> return
-            ToggleAction.Disconnect -> {
+        handleWidgetToggle(
+            currentState = MyDropVpnService.state.value,
+            disconnect = {
                 container.tunnelLauncher.disconnect()
                 updateAll(context, MyDropVpnService.state.value)
-                return
-            }
-            ToggleAction.Connect -> Unit
-        }
-
-        val pending = goAsync()
-        container.applicationScope.launch {
-            try {
-                when (container.tunnelLauncher.connect()) {
-                    is ConnectOutcome.Started -> Unit
-                    is ConnectOutcome.NeedsConsent,
-                    is ConnectOutcome.Rejected,
-                    -> {
-                        context.packageManager.getLaunchIntentForPackage(context.packageName)
-                            ?.addFlags(
-                                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP,
-                            )
-                            ?.let { launchIntent -> runCatching { context.startActivity(launchIntent) } }
-                    }
+            },
+            preflight = container.tunnelLauncher::preflightConnect,
+            startConnectService = {
+                // Start the foreground service synchronously inside onReceive() rather than
+                // awaiting TunnelLauncher.connect() in goAsync(): on Android 12+ the widget tap's
+                // temporary FGS allowlist expires during a fastest-server sweep and throws
+                // ForegroundServiceStartNotAllowedException.
+                runCatching {
+                    MyDropVpnService.connect(context, MyDropVpnService.ConnectSource.Widget)
                 }
-            } finally {
-                pending.finish()
-            }
-        }
+            },
+            onStartServiceFailed = { error ->
+                container.logs.warn(
+                    R.string.log_start_failed,
+                    error.message ?: error::class.simpleName.orEmpty(),
+                )
+            },
+            openApp = { openApp(context) },
+        )
+    }
+
+    private fun openApp(context: Context) {
+        context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            ?.let { launchIntent -> runCatching { context.startActivity(launchIntent) } }
     }
 
     companion object {
@@ -132,6 +131,51 @@ internal enum class ToggleAction {
     Connect,
     Disconnect,
     Ignore,
+}
+
+internal enum class WidgetToggleResult {
+    Ignored,
+    Disconnected,
+    StartedConnectService,
+    OpenedApp,
+}
+
+internal fun handleWidgetToggle(
+    currentState: VpnState,
+    disconnect: () -> Unit,
+    preflight: () -> ConnectPreflight,
+    startConnectService: () -> Result<Unit>,
+    onStartServiceFailed: (Throwable) -> Unit,
+    openApp: () -> Unit,
+): WidgetToggleResult {
+    when (toggleActionFor(currentState)) {
+        ToggleAction.Ignore -> return WidgetToggleResult.Ignored
+        ToggleAction.Disconnect -> {
+            disconnect()
+            return WidgetToggleResult.Disconnected
+        }
+        ToggleAction.Connect -> Unit
+    }
+
+    return when (preflight()) {
+        ConnectPreflight.Ready -> {
+            val started = startConnectService()
+            if (started.isSuccess) {
+                WidgetToggleResult.StartedConnectService
+            } else {
+                started.exceptionOrNull()?.let(onStartServiceFailed)
+                openApp()
+                WidgetToggleResult.OpenedApp
+            }
+        }
+
+        ConnectPreflight.NeedsConsent,
+        is ConnectPreflight.Rejected,
+        -> {
+            openApp()
+            WidgetToggleResult.OpenedApp
+        }
+    }
 }
 
 internal data class WidgetVisualSpec(

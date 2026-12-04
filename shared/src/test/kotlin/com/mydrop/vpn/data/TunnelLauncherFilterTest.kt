@@ -4,9 +4,11 @@ import com.mydrop.vpn.core.model.AppSettings
 import com.mydrop.vpn.core.model.CountryFilterMode
 import com.mydrop.vpn.core.model.LatencyResult
 import com.mydrop.vpn.core.model.LogEntry
+import com.mydrop.vpn.core.model.PingMode
 import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.ProxyNode
 import com.mydrop.vpn.core.model.ProxySettings
+import com.mydrop.vpn.core.model.Subscription
 import com.mydrop.vpn.core.model.TrafficStats
 import com.mydrop.vpn.core.model.VpnState
 import com.mydrop.vpn.core.model.WorldMap
@@ -18,14 +20,20 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -77,6 +85,8 @@ class TunnelLauncherFilterTest {
 
     private fun withHarness(
         latencyTester: LatencyTester = LatencyTester(timeoutProvider = { 500 }),
+        sweepBudgetMillis: Long = TunnelLauncher.SWEEP_BUDGET_MILLIS,
+        needsConsent: () -> Boolean = { false },
         block: suspend (Harness) -> Unit,
     ) {
         val dir = folder.newFolder()
@@ -94,6 +104,8 @@ class TunnelLauncherFilterTest {
                 latencyTester = latencyTester,
                 logs = logs,
                 strings = strings,
+                sweepBudgetMillis = sweepBudgetMillis,
+                needsConsent = needsConsent,
             )
             runBlocking {
                 block(Harness(profiles, settings, tunnel, logs, launcher, scope))
@@ -433,4 +445,243 @@ class TunnelLauncherFilterTest {
 
             assertEquals("nl-vless", fastest?.id)
         }
+
+    @Test
+    fun `preflightConnect checks empty profile, filters, and consent synchronously without probing`() {
+        val consentNeeded = AtomicBoolean(false)
+        val probeCalls = AtomicInteger(0)
+        val tester = LatencyTester(
+            coreProber = CoreProber { _, _, _, _, _ -> probeCalls.incrementAndGet() },
+        )
+
+        withHarness(latencyTester = tester, needsConsent = { consentNeeded.get() }) { h ->
+            // 1. Empty profile -> Rejected before consent check.
+            consentNeeded.set(true)
+            assertEquals(ConnectPreflight.Rejected("ERR_NO_SERVER"), h.launcher.preflightConnect())
+
+            val eu = node("eu", "${WorldMap.flagOf("EU")} Europe")
+            val de = node("de", "${WorldMap.flagOf("DE")} Berlin")
+            h.profiles.addNodes(listOf(eu, de))
+
+            // 2. autoSelectFastest + zero filtered nodes -> Rejected + warning logged.
+            h.settings.update {
+                it.copy(
+                    autoSelectFastest = true,
+                    serverFilterCountries = setOf("EU", "DE"),
+                    serverFilterCountryMode = CountryFilterMode.Exclude,
+                )
+            }
+            assertEquals(
+                ConnectPreflight.Rejected("ERR_NO_FILTERED_SERVERS"),
+                h.launcher.preflightConnect(),
+            )
+
+            // 2b. autoSelectFastest = false ignores filters -> proceeds to consent check.
+            h.settings.update { it.copy(autoSelectFastest = false) }
+            assertEquals(ConnectPreflight.NeedsConsent, h.launcher.preflightConnect())
+
+            // 3. Valid candidates + missing consent -> NeedsConsent without probing.
+            h.settings.update {
+                it.copy(
+                    autoSelectFastest = true,
+                    serverFilterCountries = emptySet(),
+                )
+            }
+            assertEquals(ConnectPreflight.NeedsConsent, h.launcher.preflightConnect())
+
+            // 4. Consent granted -> Ready synchronously without probing.
+            consentNeeded.set(false)
+            assertEquals(ConnectPreflight.Ready, h.launcher.preflightConnect())
+            assertEquals(0, probeCalls.get())
+        }
+    }
+
+    @Test
+    fun `sweep timeout flushes partial results and selects fastest measured server among 500 candidates`() {
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            // Emit 3 fast partial results immediately, then stall forever on the remaining 497.
+            onResult(probedNodes[0].id, 85)
+            onResult(probedNodes[1].id, 19)
+            onResult(probedNodes[2].id, 42)
+            delay(30_000L)
+        }
+        val tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+        )
+
+        withHarness(latencyTester = tester, sweepBudgetMillis = 200L) { h ->
+            val nodes = (1..500).map { i -> node("n$i", "Server $i") }
+            h.profiles.addNodes(nodes)
+            h.profiles.selectNode("n1")
+            h.settings.update {
+                it.copy(
+                    autoSelectFastest = true,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                )
+            }
+
+            val startedAt = System.currentTimeMillis()
+            val outcome = h.launcher.resolveNodeOutcome()
+            val elapsed = System.currentTimeMillis() - startedAt
+
+            assertTrue("Expected sweep to return promptly after budget, took ${elapsed}ms", elapsed < 2_000L)
+            assertEquals(ResolveOutcome.Selected(nodes[1]), outcome)
+            assertEquals("n2", h.profiles.selectedNode()?.id)
+
+            // Partial measurements must be visible in ProfileRepository immediately after sweep.
+            val latencies = h.profiles.state.value.latencies
+            assertEquals(85, latencies["n1"]?.millis)
+            assertEquals(19, latencies["n2"]?.millis)
+            assertEquals(42, latencies["n3"]?.millis)
+        }
+    }
+
+    @Test
+    fun `prioritizeSweepOrder puts chosen and previously fast servers ahead of unmeasured and failed`() =
+        withHarness { h ->
+            val failed1 = node("f1", "Dead 1")
+            val unmeasured = node("u1", "Fresh 1")
+            val slowPrev = node("s1", "Prev Slow")
+            val fastPrev = node("s2", "Prev Fast")
+            val chosen = node("c1", "Chosen")
+            val all = listOf(failed1, unmeasured, slowPrev, fastPrev, chosen)
+            h.profiles.addNodes(all)
+            h.profiles.selectNode("c1")
+
+            val staleAt = System.currentTimeMillis() - (TunnelLauncher.FRESH_WINDOW_MILLIS + 60_000L)
+            h.profiles.recordLatencies(
+                listOf(
+                    LatencyResult("f1", 0, staleAt, failed = true),
+                    LatencyResult("s1", 180, staleAt, failed = false),
+                    LatencyResult("s2", 35, staleAt, failed = false),
+                    LatencyResult("c1", 90, staleAt, failed = false),
+                ),
+            )
+
+            val ordered = h.launcher.prioritizeSweepOrder(all, chosen)
+
+            assertEquals(listOf("c1", "s2", "s1", "u1", "f1"), ordered.map { it.id })
+        }
+
+    @Test
+    fun `resolveNodeOutcome handles concurrent subscription refresh retiring old fastest node mid-sweep`() {
+        var onProbeRunning: (() -> Unit)? = null
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            onResult(probedNodes[0].id, 12) // old fastest node, will be retired mid-sweep
+            onResult(probedNodes[1].id, 45) // survives refresh
+            onProbeRunning?.invoke()
+        }
+        val tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+        )
+
+        withHarness(latencyTester = tester, sweepBudgetMillis = 2_000L) { h ->
+            val sub = Subscription(id = "sub-1", name = "Main", url = "https://example.invalid/sub")
+            h.profiles.addSubscription(sub)
+            val retired = node("retired", "Old Fast", subscriptionId = "sub-1")
+            val survivor = node("survivor", "Survivor", subscriptionId = "sub-1")
+            val added = node("added", "New Server", subscriptionId = "sub-1")
+            h.profiles.addNodes(listOf(retired, survivor))
+            h.profiles.selectNode("retired")
+            h.settings.update {
+                it.copy(
+                    autoSelectFastest = true,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                )
+            }
+
+            onProbeRunning = {
+                h.profiles.applySubscriptionUpdate(
+                    subscriptionId = "sub-1",
+                    fetchedNodes = listOf(survivor, added),
+                    userInfo = null,
+                    remoteTitle = null,
+                    webPageUrl = null,
+                )
+            }
+
+            val outcome = h.launcher.resolveNodeOutcome()
+
+            assertEquals(ResolveOutcome.Selected(survivor), outcome)
+            assertEquals("survivor", h.profiles.selectedNode()?.id)
+            assertFalse(
+                "Retired node latency must not be resurrected into ProfileState",
+                h.profiles.state.value.latencies.containsKey("retired"),
+            )
+            assertEquals(45, h.profiles.state.value.latencies["survivor"]?.millis)
+        }
+    }
+
+    @Test
+    fun `external cancellation during sweep propagates CancellationException and preserves partial results`() {
+        val partialDelivered = CompletableDeferred<Unit>()
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            onResult(probedNodes[0].id, 27)
+            partialDelivered.complete(Unit)
+            delay(30_000L)
+        }
+        val tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+        )
+
+        withHarness(latencyTester = tester, sweepBudgetMillis = 10_000L) { h ->
+            val n1 = node("n1", "Server 1")
+            val n2 = node("n2", "Server 2")
+            h.profiles.addNodes(listOf(n1, n2))
+            h.settings.update {
+                it.copy(
+                    autoSelectFastest = true,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                )
+            }
+
+            val cancelled = CompletableDeferred<Boolean>()
+            val job = h.scope.launch {
+                try {
+                    h.launcher.resolveNodeOutcome()
+                    cancelled.complete(false)
+                } catch (e: CancellationException) {
+                    cancelled.complete(true)
+                    throw e
+                }
+            }
+
+            withTimeout(2_000L) { partialDelivered.await() }
+            job.cancel()
+            assertTrue(withTimeout(2_000L) { cancelled.await() })
+            assertEquals(27, h.profiles.state.value.latencies["n1"]?.millis)
+        }
+    }
+
+    @Test
+    fun `resolveNodesForBuild deduplicates selected node and resolves failover group in parallel`() {
+        val n1 = node("n1", "One").copy(server = "one.example")
+        val n2 = node("n2", "Two").copy(server = "two.example")
+        val n3 = node("n3", "Three").copy(server = "three.example")
+        val calls = AtomicInteger(0)
+        val barrier = CountDownLatch(3)
+
+        val (selected, group) = resolveNodesForBuild(
+            node = n1,
+            group = listOf(n1, n2, n3),
+            dohUrl = ServerAddressResolver.DEFAULT_DOH,
+            resolveNode = { candidate, _ ->
+                calls.incrementAndGet()
+                barrier.countDown()
+                // Every unique node must enter concurrently; sequential execution would time out.
+                assertTrue("Expected parallel resolution", barrier.await(2, TimeUnit.SECONDS))
+                candidate.copy(server = "203.0.113.${candidate.id.removePrefix("n")}")
+            },
+        )
+
+        assertEquals(3, calls.get())
+        assertEquals("203.0.113.1", selected.server)
+        assertEquals(listOf("203.0.113.1", "203.0.113.2", "203.0.113.3"), group.map { it.server })
+    }
 }

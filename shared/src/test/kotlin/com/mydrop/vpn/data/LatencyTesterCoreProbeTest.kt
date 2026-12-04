@@ -12,10 +12,14 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -104,13 +108,13 @@ class LatencyTesterCoreProbeTest {
         assertEquals(42, results[1].millis)
         assertFalse(results[1].failed)
         assertEquals(listOf("hy1", "grp"), streamedIds)
-        assertEquals(listOf(12), seenConcurrencies.toList())
+        assertEquals(listOf(48), seenConcurrencies.toList())
 
         tunnelUp = true
         val single = tester.measure(plain, PingMode.UrlTest)
         assertEquals(setOf("hy1"), seenBatches[1])
         assertEquals(42, single.millis)
-        assertEquals(listOf(12, 8), seenConcurrencies.toList())
+        assertEquals(listOf(48, 24), seenConcurrencies.toList())
     }
 
     @Test
@@ -206,5 +210,172 @@ class LatencyTesterCoreProbeTest {
             assertTrue(resolvedServers.isEmpty())
             assertEquals("hy-domain.example", coreResolvedIps["domain-hy2"])
         }
+    }
+
+    @Test
+    fun `measureAll cancels promptly under withTimeoutOrNull even when DoH stalls`() = runBlocking {
+        val nodes = (0 until 200).map { i ->
+            vlessNode(id = "n-$i", server = "stalled-$i.example.com")
+        }
+        val probeInvocations = AtomicInteger(0)
+        val tester = LatencyTester(
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = true) },
+            coreProber = CoreProber { _, _, _, _, _ -> probeInvocations.incrementAndGet() },
+            resolveNode = { node, _ ->
+                Thread.sleep(10_000L)
+                node
+            },
+            dohBatchBudgetMillis = 5_000L,
+        )
+
+        val started = System.nanoTime()
+        val timedOut = withTimeoutOrNull(250L) {
+            tester.measureAll(nodes, PingMode.UrlTest)
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertNull(timedOut)
+        assertTrue("measureAll stalled past cancellation window: ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertEquals(0, probeInvocations.get())
+    }
+
+    @Test
+    fun `measureAll cancels cleanly when CoreProber stalls and preserves partial plain and group results`() = runBlocking {
+        val plainFast = (0 until 10).map { i -> vlessNode(id = "fast-$i") }
+        val plainSlow = (0 until 10).map { i -> vlessNode(id = "slow-$i") }
+        val gm1 = vlessNode("gm1")
+        val gm2 = vlessNode("gm2")
+        val gm3 = vlessNode("gm3")
+        val groupNode = gm1.copy(
+            id = "grp-partial",
+            name = "Partial Group",
+            group = NodeGroup(members = listOf(gm1, gm2, gm3), strategy = NodeGroup.STRATEGY_COST, maxDelayMillis = 2_000),
+        )
+
+        val streamed = ConcurrentHashMap<String, Pair<Int, Boolean>>()
+        val tester = LatencyTester(
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+            coreProber = CoreProber { _, _, _, _, onResult ->
+                plainFast.forEachIndexed { idx, node -> onResult(node.id, 20 + idx) }
+                onResult("gm1", null)
+                onResult("gm2", 47)
+                // Simulate remaining servers stalling until sweep budget cancels.
+                awaitCancellation()
+            },
+        )
+
+        val started = System.nanoTime()
+        val timedOut = withTimeoutOrNull(250L) {
+            tester.measureAll(plainFast + groupNode + plainSlow, PingMode.UrlTest) { result ->
+                streamed[result.nodeId] = result.millis to result.failed
+            }
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertNull(timedOut)
+        assertTrue("Cancellation took too long: ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertEquals(11, streamed.size)
+        plainFast.forEachIndexed { idx, node ->
+            assertEquals((20 + idx) to false, streamed[node.id])
+        }
+        assertEquals(47 to false, streamed["grp-partial"])
+        plainSlow.forEach { node ->
+            assertFalse("Unprobed node ${node.id} must not be marked failed on cancellation", streamed.containsKey(node.id))
+        }
+    }
+
+    @Test
+    fun `measureAll handles 500-node sweep preserving order, streaming every result once, and passing 48 concurrency`() = runBlocking {
+        val nodes = (0 until 500).map { i -> vlessNode(id = "srv-$i", server = "198.51.100.${(i % 250) + 1}") }
+        val seenConcurrency = AtomicInteger(0)
+        val streamCounts = ConcurrentHashMap<String, AtomicInteger>()
+
+        val prober = CoreProber { batch, _, _, concurrency, onResult ->
+            seenConcurrency.set(concurrency)
+            // Stream results out-of-order from multiple threads as Go workers do.
+            val threads = batch.chunked(50).map { chunk ->
+                Thread {
+                    for (node in chunk.reversed()) {
+                        val idx = node.id.removePrefix("srv-").toInt()
+                        onResult(node.id, if (idx % 10 == 0) null else 10 + (idx % 150))
+                    }
+                }.apply { start() }
+            }
+            threads.forEach { it.join(5_000) }
+        }
+
+        val tester = LatencyTester(
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+            coreProber = prober,
+            isTunnelRunning = { false },
+        )
+
+        val results = tester.measureAll(nodes, PingMode.UrlTest) { lr ->
+            streamCounts.computeIfAbsent(lr.nodeId) { AtomicInteger(0) }.incrementAndGet()
+        }
+
+        assertEquals(48, seenConcurrency.get())
+        assertEquals(500, results.size)
+        assertEquals(500, streamCounts.size)
+        assertTrue(streamCounts.values.all { it.get() == 1 })
+        results.forEachIndexed { idx, lr ->
+            assertEquals("srv-$idx", lr.nodeId)
+            if (idx % 10 == 0) {
+                assertTrue(lr.failed)
+                assertEquals(0, lr.millis)
+            } else {
+                assertFalse(lr.failed)
+                assertEquals(10 + (idx % 150), lr.millis)
+            }
+        }
+    }
+
+    @Test
+    fun `measureAll falls back to unresolved hostnames when DoH batch budget expires`() = runBlocking {
+        val fast = vlessNode(id = "fast", server = "fast.example.com")
+        val slow = vlessNode(id = "slow", server = "slow.example.com")
+        val probedServers = ConcurrentHashMap<String, String>()
+
+        val tester = LatencyTester(
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = true) },
+            coreProber = CoreProber { nodes, _, _, _, onResult ->
+                nodes.forEach {
+                    probedServers[it.id] = it.server
+                    onResult(it.id, 30)
+                }
+            },
+            resolveNode = { node, _ ->
+                if (node.id == "fast") {
+                    node.copy(server = "203.0.113.7")
+                } else {
+                    Thread.sleep(10_000L)
+                    node.copy(server = "203.0.113.8")
+                }
+            },
+            dohBatchBudgetMillis = 150L,
+        )
+
+        val started = System.nanoTime()
+        val results = tester.measureAll(listOf(fast, slow), PingMode.UrlTest)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("DoH budget fallback took too long: ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertEquals(2, results.size)
+        assertFalse(results[0].failed)
+        assertFalse(results[1].failed)
+        assertEquals("203.0.113.7", probedServers["fast"])
+        assertEquals("slow.example.com", probedServers["slow"])
+    }
+
+    @Test
+    fun `buildProbeConfig emits compact valid JSON for 500 nodes`() {
+        val nodes = (0 until 500).map { i ->
+            vlessNode(id = "n-$i", server = "198.51.100.${(i % 250) + 1}")
+        }
+        val raw = com.mydrop.vpn.core.xray.XrayConfigFactory.buildProbeConfig(nodes, AppSettings())
+        assertFalse("Probe config must be compact (no pretty-print newlines)", raw.contains('\n'))
+        val parsed = kotlinx.serialization.json.Json.parseToJsonElement(raw) as kotlinx.serialization.json.JsonObject
+        val outbounds = parsed["outbounds"] as kotlinx.serialization.json.JsonArray
+        assertEquals(501, outbounds.size)
     }
 }

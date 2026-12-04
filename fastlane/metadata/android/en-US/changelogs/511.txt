@@ -1,0 +1,3 @@
+- Fixed 1x1 widget first-tap connection when "Pick fastest server" is enabled; widget, Quick Settings tile, and boot auto-connect now start the foreground service immediately with instant connecting feedback.
+- Dramatically sped up URL-test latency checks for large (500+ server) subscriptions with higher Xray probe concurrency, fail-fast dead-node handling, parallel cancellable DoH resolution, compact probe configs, and batched UI/disk updates.
+- Rebuilt Xray core (libyumi.aar) with fast probe cancellation and zero socket leaks across all transports.

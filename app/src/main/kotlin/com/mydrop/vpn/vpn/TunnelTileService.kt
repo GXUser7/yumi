@@ -10,7 +10,7 @@ import com.mydrop.vpn.MainActivity
 import com.mydrop.vpn.MyDropApplication
 import com.mydrop.vpn.shared.R
 import com.mydrop.vpn.core.model.VpnState
-import com.mydrop.vpn.data.ConnectOutcome
+import com.mydrop.vpn.data.ConnectPreflight
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -57,8 +57,9 @@ class TunnelTileService : TileService() {
 
     override fun onClick() {
         val container = (application as MyDropApplication).container
-
-        if (MyDropVpnService.state.value.isActive) {
+        val current = MyDropVpnService.state.value
+        if (current is VpnState.Disconnecting) return
+        if (current.isActive) {
             container.tunnelLauncher.disconnect()
             return
         }
@@ -66,14 +67,36 @@ class TunnelTileService : TileService() {
         // A tap from the lock screen has to wait for the user to unlock: connecting reads the
         // profile, which sits in credential-encrypted storage.
         unlockAndRun {
-            container.applicationScope.launch {
-                when (val outcome = container.tunnelLauncher.connect()) {
-                    is ConnectOutcome.Started -> Unit
-                    // Both remaining cases need a screen: one to grant consent, one to add or
-                    // choose a server. Neither is something a tile can do.
-                    is ConnectOutcome.NeedsConsent -> openApp()
-                    is ConnectOutcome.Rejected -> openApp()
+            val state = MyDropVpnService.state.value
+            if (state is VpnState.Disconnecting) return@unlockAndRun
+            if (state.isActive) {
+                container.tunnelLauncher.disconnect()
+                return@unlockAndRun
+            }
+
+            when (container.tunnelLauncher.preflightConnect()) {
+                ConnectPreflight.Ready -> {
+                    // Start the foreground service synchronously inside unlockAndRun so the tile
+                    // tap's FGS exemption cannot expire while a fastest-server sweep is running,
+                    // and the tile flips to Connecting immediately.
+                    val started = runCatching {
+                        MyDropVpnService.connect(this, MyDropVpnService.ConnectSource.Tile)
+                    }
+                    if (started.isFailure) {
+                        val error = started.exceptionOrNull()
+                        container.logs.warn(
+                            R.string.log_start_failed,
+                            error?.message ?: error?.javaClass?.simpleName.orEmpty(),
+                        )
+                        openApp()
+                    }
                 }
+
+                // Both remaining cases need a screen: one to grant consent, one to add or
+                // choose a server. Neither is something a tile can do.
+                ConnectPreflight.NeedsConsent,
+                is ConnectPreflight.Rejected,
+                -> openApp()
             }
         }
     }

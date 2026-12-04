@@ -560,4 +560,77 @@ class FilteredServerPingTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `FilteredPingCoordinator batched 500-server sweep coalesces emissions and flushes partial results on cancel`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val batches = java.util.Collections.synchronizedList(mutableListOf<List<LatencyResult>>())
+                val coordinator = FilteredPingCoordinator.batched(
+                    scope = scope,
+                    recordLatencies = { batch -> batches += batch },
+                    batchWindowMillis = 100L,
+                    maxBatchSize = 32,
+                )
+
+                val nodes = (0 until 500).map { i -> node("n-$i", "Server $i") }
+                var completed = 0
+                val job = coordinator.ping(
+                    nodes = nodes,
+                    mode = PingMode.UrlTest,
+                    measure = { targets, _, onResult ->
+                        targets.mapIndexed { idx, n ->
+                            val lr = LatencyResult(n.id, 15 + idx, 1_000L, false)
+                            onResult(lr)
+                            lr
+                        }
+                    },
+                    onComplete = { completed++ },
+                )!!
+                job.join()
+
+                assertEquals(1, completed)
+                assertTrue(coordinator.pingingNodeIds.value.isEmpty())
+                val allRecorded = batches.flatten()
+                assertEquals(500, allRecorded.size)
+                assertEquals(nodes.map { it.id }.toSet(), allRecorded.map { it.nodeId }.toSet())
+                assertTrue(
+                    "Expected batched writes (<< 500), got ${batches.size}",
+                    batches.size in 1..40,
+                )
+
+                // Cancellation flushes buffered partial results that arrived before cancel.
+                batches.clear()
+                val gate = CompletableDeferred<Unit>()
+                val emittedReady = CountDownLatch(1)
+                val cancelJob = coordinator.ping(
+                    nodes = nodes.take(50),
+                    mode = PingMode.UrlTest,
+                    measure = { targets, _, onResult ->
+                        targets.take(7).forEachIndexed { idx, n ->
+                            onResult(LatencyResult(n.id, 20 + idx, 2_000L, false))
+                        }
+                        emittedReady.countDown()
+                        gate.await()
+                        emptyList()
+                    },
+                    onComplete = { completed++ },
+                )!!
+
+                assertTrue(emittedReady.await(5, TimeUnit.SECONDS))
+                cancelJob.cancel()
+                cancelJob.join()
+
+                assertEquals("onComplete must not fire on cancel", 1, completed)
+                assertTrue(coordinator.pingingNodeIds.value.isEmpty())
+                val flushedPartial = batches.flatten()
+                assertEquals(
+                    nodes.take(7).map { it.id }.toSet(),
+                    flushedPartial.map { it.nodeId }.toSet(),
+                )
+            } finally {
+                scope.cancel()
+            }
+        }
 }

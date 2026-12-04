@@ -38,6 +38,7 @@ import com.mydrop.vpn.core.model.CoreChatter
 import com.mydrop.vpn.core.model.CoreGenerations
 import com.mydrop.vpn.core.model.LogEntry
 import com.mydrop.vpn.core.model.NetworkTransport
+import com.mydrop.vpn.core.model.ProxyNode
 import com.mydrop.vpn.core.model.TrafficStats
 import com.mydrop.vpn.core.model.VpnState
 import com.mydrop.vpn.core.model.WakeRecoveryTracker
@@ -46,12 +47,17 @@ import com.mydrop.vpn.core.xray.XrayConfigFactory
 import com.mydrop.vpn.core.model.SplitTunnelMode
 import com.mydrop.vpn.core.model.SplitTunnelRules
 import com.mydrop.vpn.data.GeoAssetStore
+import com.mydrop.vpn.data.ResolveOutcome
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface as JavaNetworkInterface
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -88,12 +94,33 @@ import kotlinx.coroutines.sync.withLock
  */
 class MyDropVpnService : VpnService() {
 
+    /**
+     * Identifies which background entry point asked [MyDropVpnService] to resolve a server and
+     * raise the tunnel, so logging and failure handling match each caller.
+     */
+    enum class ConnectSource(val wireValue: String) {
+        Widget("widget"),
+        Tile("tile"),
+        Boot("boot"),
+        System("system");
+
+        val isInteractive: Boolean
+            get() = this == Widget || this == Tile
+
+        companion object {
+            fun fromWire(value: String?): ConnectSource =
+                entries.firstOrNull { it.wireValue == value } ?: System
+        }
+    }
+
     companion object {
         const val ACTION_START = "com.mydrop.vpn.action.START"
+        const val ACTION_CONNECT = "com.mydrop.vpn.action.CONNECT"
         const val ACTION_STOP = "com.mydrop.vpn.action.STOP"
         const val EXTRA_CONFIG = "config"
         const val EXTRA_NODE_ID = "node_id"
         const val EXTRA_NODE_NAME = "node_name"
+        const val EXTRA_CONNECT_SOURCE = "connect_source"
 
         /**
          * Which outbound the balancer starts pointed at.
@@ -308,6 +335,24 @@ class MyDropVpnService : VpnService() {
             context.startForegroundService(intent)
         }
 
+        /**
+         * Starts the foreground service immediately and asks it to resolve the server (including
+         * fastest-server probing when enabled), build the configuration, and raise the tunnel.
+         *
+         * Background entry points (home widget, Quick Settings tile, boot receiver) call this
+         * synchronously inside their callback instead of awaiting `TunnelLauncher.connect()`: on
+         * Android 12+ their temporary FGS-start allowlist and `BroadcastReceiver.goAsync()` window
+         * expire while a large fastest-server sweep is still running, throwing
+         * `ForegroundServiceStartNotAllowedException`.
+         */
+        fun connect(context: Context, source: ConnectSource) {
+            val intent = Intent(context, MyDropVpnService::class.java).apply {
+                action = ACTION_CONNECT
+                putExtra(EXTRA_CONNECT_SOURCE, source.wireValue)
+            }
+            context.startForegroundService(intent)
+        }
+
         fun stop(context: Context) {
             context.startService(
                 Intent(context, MyDropVpnService::class.java).apply { action = ACTION_STOP },
@@ -340,7 +385,10 @@ class MyDropVpnService : VpnService() {
      *
      * Only the newest request describes what the user wants. The rest are history.
      */
-    private val connectRequests = java.util.concurrent.atomic.AtomicLong(0)
+    private val connectRequests = AtomicLong(0)
+
+    /** Tracks any in-flight `ACTION_CONNECT` / system-start resolve+build coroutine. */
+    private var pendingConnect: PendingConnectCoordinator? = null
 
     /**
      * Counts the cores that are actually writing, which is not the same as the cores this service
@@ -524,10 +572,13 @@ class MyDropVpnService : VpnService() {
             ACTION_START -> {
                 val config = intent.getStringExtra(EXTRA_CONFIG)
                 if (config.isNullOrEmpty()) {
+                    startForegroundNotification()
                     _state.value = VpnState.Failed(null, strings.get(R.string.error_empty_config))
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                pendingConnect?.cancel()
                 // Also handed to startTunnel: the fields are what the notification and openTun
                 // read, but the coroutine must decide state from the request it was given rather
                 // than from whatever a later request has since overwritten them with.
@@ -535,62 +586,177 @@ class MyDropVpnService : VpnService() {
                 nodeName = intent.getStringExtra(EXTRA_NODE_NAME).orEmpty()
                 startForegroundNotification()
                 startTunnel(
-                    config,
-                    intent.getStringExtra(EXTRA_PINNED_TAG).orEmpty(),
-                    nodeId,
-                    nodeName,
+                    config = config,
+                    pinnedTag = intent.getStringExtra(EXTRA_PINNED_TAG).orEmpty(),
+                    requestedNodeId = nodeId,
+                    requestedNodeName = nodeName,
                 )
+            }
+
+            ACTION_CONNECT -> {
+                val source = ConnectSource.fromWire(intent.getStringExtra(EXTRA_CONNECT_SOURCE))
+                return startFromStoredProfile(source)
             }
 
             // Anything else is Android starting the service on its own initiative: Always-on VPN
             // turning the tunnel on at boot or on network change, and the restart START_STICKY
             // asks for after the process is killed. Neither carries our extras, so there is no
             // configuration to read — it has to be rebuilt from the stored profile.
-            else -> startFromStoredProfile()
+            else -> return startFromStoredProfile(ConnectSource.System)
         }
         return START_STICKY
     }
 
     /**
-     * Brings the tunnel up without an intent to take instructions from.
+     * Brings the tunnel up by resolving the server and building the configuration inside the
+     * foreground service itself.
      *
-     * The foreground notification goes up first and unconditionally: the system started this
-     * service and expects `startForeground` within seconds, and it will kill the process for
-     * missing that deadline long before a rule-set has been extracted or a server probed.
+     * The foreground notification and [VpnState.Connecting] state go up first and unconditionally:
+     * Android expects `startForeground` within seconds of `startForegroundService`, and moving
+     * state to Connecting immediately gives the widget and Quick Settings tile instant visual
+     * feedback and lets a second tap cancel an in-flight fastest-server sweep cleanly.
      */
-    private fun startFromStoredProfile() {
-        if (_state.value.isActive) return
-        startForegroundNotification()
-
-        val container = (application as MyDropApplication).container
-        scope.launch {
-            val node = container.tunnelLauncher.resolveNode()
-            if (node == null) {
-                logs.warn(R.string.log_system_start_no_server)
-                stopSelf()
-                return@launch
-            }
-            // Consent cannot be asked for from here — there is no Activity and, for Always-on,
-            // no user present. The system does grant it implicitly when the user turns Always-on
-            // VPN on, so this only fires when consent was revoked afterwards.
-            if (VpnService.prepare(this@MyDropVpnService) != null) {
-                logs.warn(R.string.log_system_start_no_permission)
-                stopSelf()
-                return@launch
-            }
-
-            val document = container.tunnelConfigs.build(node)
-            if (document == null) {
-                stopSelf()
-                return@launch
-            }
-
-            nodeId = node.id
-            nodeName = node.name
-            updateNotification()
-            logs.info(R.string.log_system_start, node.name)
-            startTunnel(document.json, document.pinnedTag, node.id, node.name)
+    private fun startFromStoredProfile(source: ConnectSource): Int {
+        val started = ensurePendingConnect().start(source)
+        if (!started) {
+            // Even when a duplicate connect arrives while already active or disconnecting, every
+            // `startForegroundService()` delivery must still call `startForeground()` promptly.
+            startForegroundNotification()
+            return if (_state.value is VpnState.Disconnecting) START_NOT_STICKY else START_STICKY
         }
+        return START_STICKY
+    }
+
+    private fun ensurePendingConnect(): PendingConnectCoordinator {
+        pendingConnect?.let { return it }
+        val container = (application as MyDropApplication).container
+        return PendingConnectCoordinator(
+            scope = scope,
+            connectRequests = connectRequests,
+            currentState = { _state.value },
+            hasConsent = { VpnService.prepare(this@MyDropVpnService) == null },
+            resolveNodeOutcome = { container.tunnelLauncher.resolveNodeOutcome() },
+            buildConfig = { node -> container.tunnelConfigs.build(node) },
+            onStartPending = { _ ->
+                val initialNode = container.profiles.selectedNode()
+                nodeId = initialNode?.id.orEmpty()
+                nodeName = if (container.settings.value.autoSelectFastest) {
+                    ""
+                } else {
+                    initialNode?.name.orEmpty()
+                }
+                _state.value = VpnState.Connecting(nodeId, VpnState.Connecting.Phase.Starting)
+                startForegroundNotification()
+            },
+            onConfigReady = { request, node, document, source ->
+                startTunnel(
+                    config = document.json,
+                    pinnedTag = document.pinnedTag,
+                    requestedNodeId = node.id,
+                    requestedNodeName = node.name,
+                    request = request,
+                    beforeCoreStart = {
+                        updateNotification()
+                        logConnectSource(source, node)
+                    },
+                )
+            },
+            onAbort = { request, source, reason ->
+                abortPendingConnect(request, source, reason)
+            },
+        ).also { pendingConnect = it }
+    }
+
+    private fun logConnectSource(source: ConnectSource, node: ProxyNode) {
+        when (source) {
+            ConnectSource.Boot -> {
+                logs.trace(NATIVE_TAG, "connect requested by boot -> ${node.name}")
+                logs.info(R.string.log_connecting_to, node.name, node.protocol.label, node.address)
+                logs.info(R.string.log_boot_connected, node.name)
+            }
+            ConnectSource.System -> logs.info(R.string.log_system_start, node.name)
+            ConnectSource.Widget,
+            ConnectSource.Tile,
+            -> {
+                logs.trace(NATIVE_TAG, "connect requested by ${source.wireValue} -> ${node.name}")
+                logs.info(R.string.log_connecting_to, node.name, node.protocol.label, node.address)
+            }
+        }
+    }
+
+    private suspend fun abortPendingConnect(
+        request: Long,
+        source: ConnectSource,
+        reason: PendingConnectAbort,
+    ) {
+        var shouldOpenApp = false
+        tunnelLock.withLock {
+            if (request != connectRequests.get()) return@withLock
+            when (reason) {
+                PendingConnectAbort.NeedsConsent -> {
+                    logs.warn(
+                        if (source == ConnectSource.Boot) {
+                            R.string.log_boot_no_permission
+                        } else {
+                            R.string.log_system_start_no_permission
+                        },
+                    )
+                    _state.value = VpnState.Disconnected
+                    shouldOpenApp = source.isInteractive
+                }
+                PendingConnectAbort.NoServers -> {
+                    if (source == ConnectSource.Boot) {
+                        logs.warn(R.string.log_boot_rejected, strings.get(R.string.error_no_server_selected))
+                    } else {
+                        logs.warn(R.string.log_system_start_no_server)
+                    }
+                    _state.value = VpnState.Disconnected
+                    shouldOpenApp = source.isInteractive
+                }
+                PendingConnectAbort.NoFilteredServers -> {
+                    if (source == ConnectSource.Boot) {
+                        logs.warn(R.string.log_boot_rejected, strings.get(R.string.error_no_filtered_servers))
+                    } else {
+                        logs.warn(R.string.log_system_start_no_server)
+                    }
+                    _state.value = VpnState.Disconnected
+                    shouldOpenApp = source.isInteractive
+                }
+                is PendingConnectAbort.ConfigBuildFailed -> {
+                    // TunnelConfigBuilder already logged R.string.log_config_failed.
+                    _state.value = VpnState.Failed(
+                        reason.node.id,
+                        strings.get(R.string.error_core_start_failed),
+                    )
+                }
+                is PendingConnectAbort.UnexpectedError -> {
+                    val message = reason.error.message
+                        ?: reason.error::class.simpleName
+                        ?: strings.get(R.string.error_core_start_failed)
+                    logs.error(R.string.log_start_failed, message)
+                    android.util.Log.e(
+                        "MyDropVpn",
+                        "connect (${source.wireValue}) failed: $message",
+                        reason.error,
+                    )
+                    _state.value = VpnState.Failed(nodeId.ifEmpty { null }, message)
+                }
+            }
+            setLocationFgsActive(false)
+            ServiceCompat.stopForeground(this@MyDropVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        if (shouldOpenApp) {
+            openLauncherActivitySafely()
+        }
+    }
+
+    private fun openLauncherActivitySafely() {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+            ?: packageManager.getLeanbackLaunchIntentForPackage(packageName)
+            ?: return
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        runCatching { startActivity(launchIntent) }
     }
 
     override fun onRevoke() {
@@ -615,6 +781,8 @@ class MyDropVpnService : VpnService() {
     override fun onDestroy() {
         logs.trace(NATIVE_TAG, "service onDestroy #${hashCode()}")
         if (live === this) live = null
+        connectRequests.incrementAndGet()
+        pendingConnect?.cancel()
         val orderly = runBlocking {
             withTimeoutOrNull(DESTROY_LOCK_TIMEOUT_MILLIS) { tunnelLock.withLock { stopTunnel() } }
         }
@@ -645,8 +813,9 @@ class MyDropVpnService : VpnService() {
         pinnedTag: String,
         requestedNodeId: String,
         requestedNodeName: String,
+        request: Long = connectRequests.incrementAndGet(),
+        beforeCoreStart: (() -> Unit)? = null,
     ) {
-        val request = connectRequests.incrementAndGet()
         scope.launch {
             tunnelLock.withLock {
                 // Checked inside the lock, not before it: what matters is whether anything newer
@@ -667,6 +836,7 @@ class MyDropVpnService : VpnService() {
                     nodeId = requestedNodeId
                     nodeName = requestedNodeName
                     _state.value = VpnState.Connecting(nodeId, VpnState.Connecting.Phase.Starting)
+                    beforeCoreStart?.invoke()
 
                     NativeStderrCapture.install(logs)
 
@@ -792,16 +962,28 @@ class MyDropVpnService : VpnService() {
      */
     private fun stopTunnelWhenIdle(reason: String) {
         logs.trace(NATIVE_TAG, "stop requested: $reason")
-        // Retires every connect still waiting for the lock. Without this, tapping through a few
-        // servers and then tapping off would stop the tunnel and immediately watch the last queued
-        // connect raise it again — the one instruction the user gave last would be the one ignored.
-        connectRequests.incrementAndGet()
+        // Retires every connect still waiting for the lock and aborts any in-flight server sweep.
+        // Without this, tapping off while auto-select is probing or while connects are queued would
+        // stop the tunnel and immediately watch the superseded connect raise it again.
+        val stopRequest = connectRequests.incrementAndGet()
+        pendingConnect?.cancel()
         if (_state.value.isActive) _state.value = VpnState.Disconnecting
-        scope.launch { tunnelLock.withLock { stopTunnel() } }
+        scope.launch {
+            tunnelLock.withLock {
+                if (stopRequest != connectRequests.get()) return@withLock
+                stopTunnel(forceStopSelfWhenDisconnected = true)
+            }
+        }
     }
 
-    private fun stopTunnel() {
-        if (_state.value is VpnState.Disconnected) return
+    private fun stopTunnel(forceStopSelfWhenDisconnected: Boolean = false) {
+        if (_state.value is VpnState.Disconnected) {
+            if (forceStopSelfWhenDisconnected) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return
+        }
         logs.trace(NATIVE_TAG, "tearing the core down")
 
         // A failure has to survive the teardown it triggers. The old code set Failed, called this,
@@ -1835,4 +2017,112 @@ class MyDropVpnService : VpnService() {
         startForegroundNotification()
     }
 
+}
+
+internal sealed interface PendingConnectAbort {
+    data object NeedsConsent : PendingConnectAbort
+    data object NoServers : PendingConnectAbort
+    data object NoFilteredServers : PendingConnectAbort
+    data class ConfigBuildFailed(val node: ProxyNode) : PendingConnectAbort
+    data class UnexpectedError(val error: Throwable) : PendingConnectAbort
+}
+
+/**
+ * Coordinates the asynchronous resolve -> build -> handoff pipeline for `ACTION_CONNECT` and
+ * system-initiated starts so they stay deduplicated, generation-guarded, and cleanly cancellable
+ * when `ACTION_STOP`, `ACTION_START`, `onRevoke`, or `onDestroy` arrives mid-sweep.
+ */
+internal class PendingConnectCoordinator(
+    private val scope: CoroutineScope,
+    private val connectRequests: AtomicLong,
+    private val currentState: () -> VpnState,
+    private val hasConsent: () -> Boolean,
+    private val resolveNodeOutcome: suspend () -> ResolveOutcome,
+    private val buildConfig: (ProxyNode) -> XrayConfigFactory.Document?,
+    private val onStartPending: (MyDropVpnService.ConnectSource) -> Unit,
+    private val onConfigReady: (
+        request: Long,
+        node: ProxyNode,
+        document: XrayConfigFactory.Document,
+        source: MyDropVpnService.ConnectSource,
+    ) -> Unit,
+    private val onAbort: suspend (
+        request: Long,
+        source: MyDropVpnService.ConnectSource,
+        reason: PendingConnectAbort,
+    ) -> Unit,
+) {
+    private val activeJob = AtomicReference<Job?>(null)
+
+    val isRunning: Boolean
+        get() = activeJob.get()?.isActive == true
+
+    /**
+     * Begins an async resolve+build connect if the tunnel is idle.
+     *
+     * Returns `false` if a tunnel is already active, disconnecting, or already resolving, so
+     * duplicate taps never spawn overlapping sweeps.
+     */
+    fun start(source: MyDropVpnService.ConnectSource): Boolean {
+        val state = currentState()
+        if (state.isActive || state is VpnState.Disconnecting || isRunning) {
+            return false
+        }
+        onStartPending(source)
+        val request = connectRequests.incrementAndGet()
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (!hasConsent()) {
+                    onAbort(request, source, PendingConnectAbort.NeedsConsent)
+                    return@launch
+                }
+
+                val resolved = resolveNodeOutcome()
+                if (request != connectRequests.get() || !isActive) return@launch
+
+                val node = when (resolved) {
+                    is ResolveOutcome.Selected -> resolved.node
+                    ResolveOutcome.NoServers -> {
+                        onAbort(request, source, PendingConnectAbort.NoServers)
+                        return@launch
+                    }
+                    ResolveOutcome.NoFilteredServers -> {
+                        onAbort(request, source, PendingConnectAbort.NoFilteredServers)
+                        return@launch
+                    }
+                }
+
+                // Re-check consent after the sweep window in case VPN permission was revoked.
+                if (!hasConsent()) {
+                    onAbort(request, source, PendingConnectAbort.NeedsConsent)
+                    return@launch
+                }
+
+                val document = buildConfig(node)
+                if (request != connectRequests.get() || !isActive) return@launch
+                if (document == null) {
+                    onAbort(request, source, PendingConnectAbort.ConfigBuildFailed(node))
+                    return@launch
+                }
+
+                onConfigReady(request, node, document, source)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (request == connectRequests.get()) {
+                    onAbort(request, source, PendingConnectAbort.UnexpectedError(error))
+                }
+            } finally {
+                activeJob.compareAndSet(job, null)
+            }
+        }
+        activeJob.getAndSet(job)?.cancel()
+        job.start()
+        return true
+    }
+
+    fun cancel() {
+        activeJob.getAndSet(null)?.cancel()
+    }
 }

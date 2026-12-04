@@ -1,15 +1,20 @@
 package com.mydrop.vpn.data
 
 import android.content.Context
+import android.os.Looper
 import com.mydrop.vpn.shared.R
 import com.mydrop.vpn.core.model.ProviderProfile
 import com.mydrop.vpn.core.model.ProxyNode
 import com.mydrop.vpn.core.model.RoutingMode
 import com.mydrop.vpn.core.model.dialed
 import com.mydrop.vpn.core.xray.XrayConfigFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 
 /**
  * Turns a chosen server into the document the core reads at startup.
@@ -57,9 +62,7 @@ class TunnelConfigBuilder(
     /** Whether the databases on disk hold a `geosite:`/`geoip:` category; see `GeoAssetStore.knows`. */
     private val geoKnown: (String) -> Boolean = { false },
     /** Optional server-address DoH resolver hook (overridden in unit tests). */
-    private val resolveNode: (ProxyNode, String) -> ProxyNode = { node, doh ->
-        ServerAddressResolver.resolveNode(node, doh)
-    },
+    private val resolveNode: ((ProxyNode, String) -> ProxyNode)? = null,
 ) {
 
     /** What the running document decided about IPv6, and the members it decided it for. */
@@ -230,15 +233,10 @@ class TunnelConfigBuilder(
         // Read once, so the record below describes the document this call built even if the
         // watchdog changes the flag while the build is running.
         val dnsFallback = _dnsFallback.value
-        val selectedForBuild = if (effective.resolveServerAddress) {
-            resolveNode(node, effective.resolveDohUrl)
+        val (selectedForBuild, groupForBuild) = if (effective.resolveServerAddress) {
+            resolveNodesForBuild(node, group, effective.resolveDohUrl, resolveNode)
         } else {
-            node
-        }
-        val groupForBuild = if (effective.resolveServerAddress) {
-            group.map { resolveNode(it, effective.resolveDohUrl) }
-        } else {
-            group
+            node to group
         }
 
         return runCatching {
@@ -290,4 +288,52 @@ class TunnelConfigBuilder(
             null
         }
     }
+}
+
+/**
+ * Resolves [node] and every unique server in [group] once via [resolveNode].
+ *
+ * When failover is enabled (`group.size > 1`), resolving off the main thread runs the switchable
+ * group's DoH lookups concurrently instead of paying `N × timeout` sequentially when the cache is
+ * cold.
+ */
+internal fun resolveNodesForBuild(
+    node: ProxyNode,
+    group: List<ProxyNode>,
+    dohUrl: String,
+    resolveNode: ((ProxyNode, String) -> ProxyNode)? = null,
+): Pair<ProxyNode, List<ProxyNode>> {
+    if (resolveNode == null) {
+        val combined = ArrayList<ProxyNode>(group.size + 1).apply {
+            add(node)
+            addAll(group)
+        }
+        val resolved = ServerAddressResolver.resolveNodesBlocking(combined, dohUrl)
+        return resolved.first() to resolved.drop(1)
+    }
+
+    val unique = LinkedHashMap<ProxyNode, ProxyNode>(group.size + 1)
+    unique[node] = node
+    group.forEach { unique.putIfAbsent(it, it) }
+
+    val onMainThread = runCatching {
+        Looper.myLooper() == Looper.getMainLooper()
+    }.getOrDefault(false)
+
+    val resolvedByOriginal: Map<ProxyNode, ProxyNode> =
+        if (unique.size <= 1 || onMainThread) {
+            unique.keys.associateWith { resolveNode(it, dohUrl) }
+        } else {
+            val originals = unique.keys.toList()
+            val resolved = runBlocking(Dispatchers.IO) {
+                originals.map { candidate ->
+                    async { resolveNode(candidate, dohUrl) }
+                }.awaitAll()
+            }
+            originals.zip(resolved).toMap()
+        }
+
+    val selectedResolved = resolvedByOriginal[node] ?: node
+    val groupResolved = group.map { resolvedByOriginal[it] ?: it }
+    return selectedResolved to groupResolved
 }
