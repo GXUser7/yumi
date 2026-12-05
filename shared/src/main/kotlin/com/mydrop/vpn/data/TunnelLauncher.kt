@@ -146,9 +146,9 @@ class TunnelLauncher(
         // something to switch.
         if (!tunnel.state.value.isActive) return
         val reason = when {
-            reloadConfig -> "config reload"
-            rulesChange -> "provider rules differ"
-            else -> "failover"
+            reloadConfig -> REASON_CONFIG_RELOAD
+            rulesChange -> REASON_PROVIDER_RULES
+            else -> REASON_FAILOVER
         }
         tunnel.connect(node, reason)
     }
@@ -319,5 +319,9 @@ class TunnelLauncher(
         const val FRESH_WINDOW_MILLIS = 30 * 60 * 1000L
 
         const val SWEEP_BUDGET_MILLIS = 6_000L
+
+        internal const val REASON_CONFIG_RELOAD = "config reload"
+        internal const val REASON_PROVIDER_RULES = "provider rules differ"
+        internal const val REASON_FAILOVER = "failover"
     }
 }

@@ -1,6 +1,16 @@
 package com.mydrop.vpn.data
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
+import android.os.Bundle
+import android.os.PowerManager
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -14,6 +24,7 @@ import kotlinx.coroutines.launch
 import com.mydrop.vpn.pairing.PairingClient
 import com.mydrop.vpn.remote.RemoteClient
 import com.mydrop.vpn.remote.RemoteProbe
+import com.mydrop.vpn.vpn.CrashAndExitRecorder
 import com.mydrop.vpn.vpn.XrayCore
 
 /**
@@ -24,7 +35,19 @@ class AppContainer(context: Context) {
 
     private val appContext = context.applicationContext
 
-    val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var reportCoroutineFailure: (CoroutineContext, Throwable) -> Unit = { _, error ->
+        runCatching { android.util.Log.e(COROUTINE_TAG, "uncaught coroutine failure", error) }
+    }
+
+    private val coroutineExceptionHandler = CoroutineExceptionHandler { coroutineContext, throwable ->
+        runCatching { reportCoroutineFailure(coroutineContext, throwable) }
+    }
+
+    val applicationScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + coroutineExceptionHandler,
+    )
+
+    private val appForegroundCount = AtomicInteger(0)
 
     private val versionName: String = runCatching {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName
@@ -109,6 +132,12 @@ class AppContainer(context: Context) {
     })
 
     val logs = LogRepository(strings, diagnostics)
+
+    init {
+        reportCoroutineFailure = ::logCoroutineFailure
+        CrashAndExitRecorder.install(appContext, diagnostics, logs)
+    }
+
     val connectionLog = ConnectionLog()
     val profiles = ProfileRepository(context.filesDir, applicationScope, writeFailure)
     val latencyTester = LatencyTester(
@@ -358,6 +387,11 @@ class AppContainer(context: Context) {
         scope = applicationScope,
         geoZones = geoZones,
         geoMonitor = geoMonitor,
+        isDeviceIdle = {
+            runCatching {
+                appContext.getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
+            }.getOrDefault(false)
+        },
     )
 
     /** Hands applications IPv6 only through servers that were seen to carry it. */
@@ -407,6 +441,9 @@ class AppContainer(context: Context) {
         logs = logs,
         scope = applicationScope,
         refreshOnStart = isTelevision,
+        shouldRunBackgroundTick = {
+            isTelevision || tunnel.state.value.isActive || appForegroundCount.get() > 0
+        },
     )
 
     /** Hands a running tunnel a new configuration when a setting it was built from changes. */
@@ -432,6 +469,8 @@ class AppContainer(context: Context) {
     private companion object {
         /** Members past this buy nothing: the app only ever chooses from the lists above. */
         const val SWITCHABLE_LIMIT = com.mydrop.vpn.core.model.FailoverGroup.SWITCHABLE
+        const val COROUTINE_TAG = "YumiCoroutine"
+        const val MAX_COROUTINE_STACK_CHARS = 8_192
     }
 
     init {
@@ -439,6 +478,25 @@ class AppContainer(context: Context) {
         reportWriteFailure = { error ->
             logs.error(R.string.log_store_write_failed, error.message ?: error::class.simpleName.orEmpty())
         }
+        (appContext as? Application)?.registerActivityLifecycleCallbacks(
+            object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityStarted(activity: Activity) {
+                    if (appForegroundCount.incrementAndGet() == 1) {
+                        subscriptionScheduler.onBecameActive()
+                    }
+                }
+
+                override fun onActivityStopped(activity: Activity) {
+                    appForegroundCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+                }
+
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                override fun onActivityResumed(activity: Activity) = Unit
+                override fun onActivityPaused(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            },
+        )
         remoteHost?.start()
         failoverWatchdog.start()
         geoMonitor.start()
@@ -452,6 +510,14 @@ class AppContainer(context: Context) {
             tunnel.state.collect { state ->
                 com.mydrop.vpn.vpn.TunnelWidgetProvider.updateAll(appContext, state)
             }
+        }
+        applicationScope.launch {
+            tunnel.state
+                .map { it is VpnState.Connected }
+                .distinctUntilChanged()
+                .collect { connected ->
+                    if (connected) subscriptionScheduler.onBecameActive()
+                }
         }
         applicationScope.launch {
             geoAssets.state
@@ -469,6 +535,23 @@ class AppContainer(context: Context) {
                     }
                 }
         }
+    }
+
+    private fun logCoroutineFailure(coroutineContext: CoroutineContext, throwable: Throwable) {
+        val name = coroutineContext[CoroutineName]?.name
+        val where = if (name != null) "coroutine=$name" else "coroutine"
+        val stack = StringWriter().also { writer ->
+            throwable.printStackTrace(PrintWriter(writer))
+        }.toString().let { raw ->
+            if (raw.length > MAX_COROUTINE_STACK_CHARS) {
+                raw.take(MAX_COROUTINE_STACK_CHARS) + "\n... (truncated)"
+            } else {
+                raw
+            }
+        }
+        diagnostics.write('E', COROUTINE_TAG, "uncaught failure on $where: $stack")
+        logs.error("Uncaught $where error: ${throwable.message ?: throwable::class.simpleName.orEmpty()}")
+        runCatching { android.util.Log.e(COROUTINE_TAG, "uncaught failure on $where", throwable) }
     }
 
     /** Whether the current connection is metered; see MainViewModel.speedTestIsMetered. */

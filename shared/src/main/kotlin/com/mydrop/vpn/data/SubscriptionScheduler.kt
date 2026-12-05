@@ -38,6 +38,15 @@ class SubscriptionScheduler(
      * would mean whenever Android happened to kill it.
      */
     private val refreshOnStart: Boolean = false,
+    /**
+     * Whether periodic background ticks are allowed to fetch and parse subscriptions right now.
+     *
+     * On phones Android 17 kills cached processes (`importance=400`, `EXCESSIVE_CPU_USAGE`) that
+     * exceed the ~2% cached CPU budget — refreshing a 750-server subscription every 30 minutes
+     * while the tunnel is off and the UI is backgrounded hits that cap. Defaults to `true` so
+     * existing callers and unit tests stay compatible.
+     */
+    private val shouldRunBackgroundTick: () -> Boolean = { true },
 ) {
 
     /**
@@ -61,6 +70,7 @@ class SubscriptionScheduler(
             }
             while (isActive) {
                 delay(TICK_MILLIS)
+                if (!shouldRunBackgroundTick()) continue
                 runCatching { refreshDue() }
                     .onFailure { logs.warn(R.string.log_auto_update_failed, it.message.orEmpty()) }
             }
@@ -76,11 +86,26 @@ class SubscriptionScheduler(
         }
     }
 
+    /**
+     * Prompts an immediate due-check when the app or tunnel becomes active again (e.g. VPN connects
+     * or an Activity enters the foreground) so subscriptions that became overdue while cached
+     * refresh promptly instead of waiting for the next periodic tick.
+     */
+    fun onBecameActive() {
+        if (!settings.value.subscriptionAutoUpdate) return
+        if (!shouldRunBackgroundTick()) return
+        scope.launch {
+            runCatching { refreshDue(startup = false) }
+                .onFailure { logs.warn(R.string.log_auto_update_failed, it.message.orEmpty()) }
+        }
+    }
+
     private suspend fun refreshDue(startup: Boolean = false) = mutex.withLock {
         val current = settings.value
         if (startup) {
             if (!refreshOnStart && !current.subscriptionUpdateOnStart) return
         } else {
+            if (!shouldRunBackgroundTick()) return
             if (!current.subscriptionAutoUpdate) return
         }
         val interval = current.subscriptionUpdateMinutes

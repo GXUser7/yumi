@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,7 +59,67 @@ var (
 	// callbacks on different threads, and the losing order leaks a running core with no handle.
 	mu       sync.Mutex
 	instance *core.Instance
+
+	// Soft Go heap ceiling for Android so the runtime aggressively collects and scavenges
+	// before Android's lmkd reclaims the VPN process overnight (default GOMEMLIMIT is unlimited).
+	memoryTuningOnce sync.Once
+
+	// compositeDns keeps internet.dnsClient pinned to a single thread-safe wrapper across
+	// core Start/Stop cycles so Stop() never writes to Xray's unlocked global dnsClient.
+	compositeDns = &yumiCompositeDns{}
 )
+
+const androidSoftMemoryLimit int64 = 128 << 20
+
+func initMemoryTuning() {
+	configureMemoryLimit(runtime.GOOS, os.Getenv("GOMEMLIMIT"), debug.SetMemoryLimit)
+}
+
+func configureMemoryLimit(goos string, envLimit string, apply func(int64) int64) bool {
+	if goos != "android" || envLimit != "" || apply == nil {
+		return false
+	}
+	apply(androidSoftMemoryLimit)
+	return true
+}
+
+// yumiCompositeDns routes internet.LookupForIP lookups to the active live core's DNS client
+// (or localdns when no core is running) without mutating xray-core's unlocked global dnsClient
+// on Stop() or failed Start().
+type yumiCompositeDns struct {
+	mu   sync.RWMutex
+	live xdns.Client
+}
+
+func (d *yumiCompositeDns) Type() interface{} { return xdns.ClientType() }
+func (d *yumiCompositeDns) Start() error      { return nil }
+func (d *yumiCompositeDns) Close() error      { return nil }
+
+func (d *yumiCompositeDns) setLive(c xdns.Client) {
+	d.mu.Lock()
+	d.live = c
+	d.mu.Unlock()
+}
+
+func (d *yumiCompositeDns) LookupIP(domain string, option xdns.IPOption) ([]v2net.IP, uint32, error) {
+	d.mu.RLock()
+	c := d.live
+	d.mu.RUnlock()
+	if c != nil {
+		return c.LookupIP(domain, option)
+	}
+	return localdns.New().LookupIP(domain, option)
+}
+
+func (d *yumiCompositeDns) IsOwnLink(ctx context.Context) bool {
+	d.mu.RLock()
+	c := d.live
+	d.mu.RUnlock()
+	if v, ok := c.(interface{ IsOwnLink(context.Context) bool }); ok {
+		return v.IsOwnLink(ctx)
+	}
+	return false
+}
 
 // Protector is implemented on the Kotlin side by the VpnService.
 //
@@ -463,20 +525,23 @@ func startCore(
 		return errors.New("refusing to start without a tunnel descriptor")
 	}
 
+	memoryTuningOnce.Do(initMemoryTuning)
 	systemDialerOnce.Do(installSystemDialer)
 	protectorMu.Lock()
 	protector = p
 	protectorMu.Unlock()
 
+	var started *core.Instance
 	success := false
 	defer func() {
 		if !success {
 			compositeObm.setLive(nil)
-			if probeHost.Load() != nil {
-				internet.InitSystemDialer(localdns.New(), compositeObm)
-			}
+			compositeDns.setLive(nil)
 			if stopped := cancelCoreLifecycle(); stopped != nil {
 				closeGrpcConnsForGenCtx(stopped)
+			}
+			if started != nil {
+				unbindCoreInstance(started)
 			}
 			protectorMu.Lock()
 			protector = nil
@@ -548,19 +613,33 @@ func startCore(
 	}
 
 	genCtx, _ := beginCoreLifecycle()
-	started, err := core.New(config)
+	// Defer outbound construction until after internet.InitSystemDialer is restored to the
+	// stable (compositeDns, compositeObm) pair so core.New cannot leave internet.obm pointed
+	// at liveObm across hundreds of outbound builds while StartProbe workers run concurrently.
+	pendingOutbounds := config.Outbound
+	config.Outbound = nil
+	started, err = core.New(config)
+	if err == nil {
+		if liveObm, ok := started.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && liveObm != nil {
+			compositeObm.setLive(liveObm)
+		}
+		if liveDns, ok := started.GetFeature(xdns.ClientType()).(xdns.Client); ok && liveDns != nil {
+			compositeDns.setLive(liveDns)
+		} else {
+			compositeDns.setLive(nil)
+		}
+	}
+	internet.InitSystemDialer(compositeDns, compositeObm)
 	if err != nil {
 		return err
 	}
-	if liveObm, ok := started.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && liveObm != nil {
-		compositeObm.setLive(liveObm)
-		if liveDns, ok := started.GetFeature(xdns.ClientType()).(xdns.Client); ok && liveDns != nil {
-			internet.InitSystemDialer(liveDns, compositeObm)
-		} else {
-			internet.InitSystemDialer(localdns.New(), compositeObm)
+	bindCoreInstance(started, genCtx, pinnedTag)
+	for _, ob := range pendingOutbounds {
+		if err := core.AddOutboundHandler(started, ob); err != nil {
+			_ = started.Close()
+			return err
 		}
 	}
-	bindCoreInstance(started, genCtx, pinnedTag)
 
 	rawTun, err := core.CreateObject(started, &tun.GuardedConfig{
 		Tag:              tunInbound.GetTag(),
@@ -633,24 +712,22 @@ func Stop() error {
 	defer mu.Unlock()
 
 	compositeObm.setLive(nil)
+	compositeDns.setLive(nil)
 	if stopped := cancelCoreLifecycle(); stopped != nil {
 		closeGrpcConnsForGenCtx(stopped)
 	}
 
 	if instance == nil {
-		if probeHost.Load() != nil {
-			internet.InitSystemDialer(localdns.New(), compositeObm)
-		}
 		protectorMu.Lock()
 		protector = nil
 		protectorMu.Unlock()
 		return nil
 	}
-	err := instance.Close()
+	closing := instance
 	instance = nil
-	if probeHost.Load() != nil {
-		internet.InitSystemDialer(localdns.New(), compositeObm)
-	}
+	err := closing.Close()
+	unbindCoreInstance(closing)
+	closing = nil
 
 	protectorMu.Lock()
 	protector = nil
@@ -661,6 +738,11 @@ func Stop() error {
 	tagsMu.Lock()
 	nodeTags = nil
 	tagsMu.Unlock()
+
+	// Reclaim closed router/geo/DNS tables and advise Android's kernel to drop unused heap pages
+	// before a Doze/handover restart allocates the next core generation.
+	runtime.GC()
+	debug.FreeOSMemory()
 
 	return err
 }

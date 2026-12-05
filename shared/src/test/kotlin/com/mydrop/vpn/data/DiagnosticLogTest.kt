@@ -1,12 +1,19 @@
 package com.mydrop.vpn.data
 
+import com.mydrop.vpn.core.model.LogEntry
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.File
 
 /**
  * The journal on disk, now that it is written in release builds too.
@@ -78,5 +85,106 @@ class DiagnosticLogTest {
 
         val text = log.read()
         assertTrue(text.indexOf("older") < text.indexOf("newer"))
+    }
+
+    @Test
+    fun `concurrent writes across many threads never throw or corrupt timestamps`() {
+        val log = journal(maxBytes = 256 * 1024L)
+        val threadCount = 12
+        val perThread = 200
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threadCount)
+        val errors = CopyOnWriteArrayList<Throwable>()
+
+        repeat(threadCount) { t ->
+            Thread {
+                try {
+                    start.await()
+                    repeat(perThread) { i ->
+                        log.write('I', "Yumi", "thread=$t seq=$i")
+                    }
+                } catch (e: Throwable) {
+                    errors += e
+                } finally {
+                    done.countDown()
+                }
+            }.start()
+        }
+
+        start.countDown()
+        assertTrue("threads timed out", done.await(15, TimeUnit.SECONDS))
+        assertTrue("unexpected exceptions during concurrent write: $errors", errors.isEmpty())
+
+        val entries = log.readRecentEntries(maxEntries = threadCount * perThread + 10, maxBytes = 512 * 1024L)
+        assertEquals(threadCount * perThread, entries.size)
+        assertTrue(entries.all { it.level == LogEntry.Level.Info && it.message.startsWith("thread=") })
+    }
+
+    @Test
+    fun `readRecentEntries skips trace lines, preserves foreign tags, and folds continuations`() {
+        val log = journal(maxBytes = 64 * 1024L)
+        log.write('I', "Yumi", "tunnel up")
+        log.write('T', "YumiFailover", "probe details\n  trace continuation")
+        log.write('W', "YumiExit", "previous process exit: reason=EXCESSIVE_RESOURCE_USAGE(9)")
+        log.write('E', "YumiCrash", "uncaught exception on thread=main:\njava.lang.IllegalStateException: boom\n\tat Foo.bar(Foo.kt:1)")
+        log.write('D', "Yumi", "debug note")
+
+        val entries = log.readRecentEntries(maxEntries = 10)
+        assertEquals(4, entries.size)
+        assertEquals(LogEntry.Level.Info, entries[0].level)
+        assertEquals("tunnel up", entries[0].message)
+
+        assertEquals(LogEntry.Level.Warn, entries[1].level)
+        assertEquals("YumiExit: previous process exit: reason=EXCESSIVE_RESOURCE_USAGE(9)", entries[1].message)
+
+        assertEquals(LogEntry.Level.Error, entries[2].level)
+        assertTrue(entries[2].message.startsWith("YumiCrash: uncaught exception on thread=main:"))
+        assertTrue(entries[2].message.contains("java.lang.IllegalStateException: boom"))
+        assertTrue(entries[2].message.contains("at Foo.bar(Foo.kt:1)"))
+
+        assertEquals(LogEntry.Level.Debug, entries[3].level)
+        assertEquals("debug note", entries[3].message)
+    }
+
+    @Test
+    fun `readRecentEntries reads tail across rotated halves and caps maxEntries and maxBytes`() {
+        val log = journal(maxBytes = 200L)
+        repeat(40) { i ->
+            log.write('I', "Yumi", "entry-$i padding-payload-to-trigger-rotation")
+        }
+        assertTrue(File(folder.root, "test.log.1").isFile)
+
+        val limitedByEntries = log.readRecentEntries(maxEntries = 3, maxBytes = 64 * 1024L)
+        assertEquals(3, limitedByEntries.size)
+        assertTrue(limitedByEntries[0].message.startsWith("entry-37"))
+        assertTrue(limitedByEntries[1].message.startsWith("entry-38"))
+        assertTrue(limitedByEntries[2].message.startsWith("entry-39"))
+
+        // Seeking into the tail drops any partial first line and returns only whole recent lines.
+        val limitedByBytes = log.readRecentEntries(maxEntries = 100, maxBytes = 160L)
+        assertTrue(limitedByBytes.isNotEmpty())
+        assertTrue(limitedByBytes.last().message.startsWith("entry-39"))
+    }
+
+    @Test
+    fun `readRecentEntries wraps future dates across New Year Eve to the previous year`() {
+        val file = File(folder.root, "test.log")
+        val nowCal = Calendar.getInstance()
+        val futureCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 10) }
+        val stamp = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(futureCal.time)
+        file.writeText("$stamp W/Yumi rolled over line\n")
+
+        val entries = journal().readRecentEntries()
+        assertEquals(1, entries.size)
+        val parsedCal = Calendar.getInstance().apply { timeInMillis = entries.single().timestampMillis }
+        assertEquals(nowCal.get(Calendar.YEAR) - 1, parsedCal.get(Calendar.YEAR))
+    }
+
+    @Test
+    fun `readRecentEntries handles missing or corrupt files without throwing`() {
+        assertTrue(journal().readRecentEntries().isEmpty())
+
+        File(folder.root, "test.log").writeText("not a valid log line\n99-99 99:99:99.999 I/Yumi bad\n")
+        assertTrue(journal().readRecentEntries().isEmpty())
     }
 }

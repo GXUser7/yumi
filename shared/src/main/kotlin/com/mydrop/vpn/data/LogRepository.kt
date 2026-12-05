@@ -51,6 +51,23 @@ class LogRepository(
     private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
     val entries: StateFlow<List<LogEntry>> = _entries.asStateFlow()
 
+    init {
+        // Preload the tail from disk so after a crash, ANR, or OS kill the Logs screen
+        // immediately shows the events leading up to process exit instead of opening empty.
+        val preloadLimit = minOf(capacity, PRELOAD_MAX_ENTRIES)
+        val restored = if (preloadLimit > 0) {
+            diagnostics?.readRecentEntries(maxEntries = preloadLimit)?.takeLast(capacity).orEmpty()
+        } else {
+            emptyList()
+        }
+        if (restored.isNotEmpty()) {
+            synchronized(lock) {
+                buffer.addAll(restored)
+                _entries.value = buffer.toList()
+            }
+        }
+    }
+
     fun log(level: LogEntry.Level, message: String) {
         // Debug and trace from the core are per-connection chatter: thousands of lines an hour,
         // and they would rotate the file past anything worth keeping within the hour. They stay in
@@ -101,5 +118,9 @@ class LogRepository(
         synchronized(lock) { buffer.clear() }
         _entries.value = emptyList()
         diagnostics?.clear()
+    }
+
+    private companion object {
+        const val PRELOAD_MAX_ENTRIES = 500
     }
 }

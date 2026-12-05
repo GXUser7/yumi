@@ -130,7 +130,13 @@ object XrayCore : TunnelBridge {
     fun setLogger(sink: ((LogEntry.Level, String) -> Unit)?) {
         runCatching {
             Yumi.setLogger(
-                sink?.let { forward -> Logger { level, message -> forward(levelOf(level), message) } },
+                sink?.let { forward ->
+                    Logger { level, message ->
+                        // gobind emits CallVoidMethod without ExceptionClear; never let a JVM
+                        // exception escape back onto a Go-attached JNI thread.
+                        runCatching { forward(levelOf(level), message) }
+                    }
+                },
             )
         }.onFailure { Log.e(TAG, "log bridge rejected", it) }
     }
@@ -279,9 +285,13 @@ object XrayCore : TunnelBridge {
                     timeoutMillis.toLong(),
                     concurrency.toLong(),
                     ProbeCallback { tag, delay ->
-                        val nodeId = tagToNodeId[tag] ?: return@ProbeCallback
-                        if (reported.add(nodeId)) {
-                            onResult(nodeId, delay.toInt().takeIf { it > 0 })
+                        // gobind emits CallVoidMethod without ExceptionClear; guard against any
+                        // exception escaping back onto a Go probe worker's JNIEnv.
+                        runCatching {
+                            val nodeId = tagToNodeId[tag] ?: return@runCatching
+                            if (reported.add(nodeId)) {
+                                onResult(nodeId, delay.toInt().takeIf { it > 0 })
+                            }
                         }
                     },
                 )

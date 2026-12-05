@@ -14,6 +14,8 @@ import com.mydrop.vpn.core.model.VpnState
 import com.mydrop.vpn.core.xray.XrayConfigFactory
 import com.mydrop.vpn.vpn.MyDropVpnService
 import com.mydrop.vpn.vpn.XrayCore
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,13 +50,20 @@ class XrayTunnelController(
     override val transport: StateFlow<NetworkTransport> = MyDropVpnService.transport
     override val screenOn: StateFlow<Boolean> = MyDropVpnService.screenOn
 
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        val message = throwable.message ?: throwable::class.simpleName ?: "unknown error"
+        runCatching { logs.error(R.string.log_start_failed, message) }
+        runCatching { android.util.Log.e(TAG, "uncaught controller coroutine error", throwable) }
+    }
+
     /**
      * Building a configuration reads the settings store and claims a loopback port, and [connect]
      * is called straight from a tap handler — on the main thread, on a screen that is animating.
      * The lock keeps two quick taps in the server list in the order they were made.
      */
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
     private val buildLock = Mutex()
+    private val disconnectGeneration = AtomicLong(0)
 
     /**
      * Non-null when the user has not yet granted VPN consent. The returned intent has to be
@@ -63,12 +72,31 @@ class XrayTunnelController(
     override fun permissionIntent(): Intent? = VpnService.prepare(context)
 
     override fun connect(node: ProxyNode, reason: String) {
-        scope.launch { connectNow(node, reason) }
+        val generation = disconnectGeneration.get()
+        scope.launch { connectInternal(node, reason, generation) }
     }
 
     override suspend fun connectNow(node: ProxyNode, reason: String) {
+        connectInternal(node, reason, disconnectGeneration.get())
+    }
+
+    private suspend fun connectInternal(node: ProxyNode, reason: String, requestGeneration: Long) {
+        val requiresActive = reason in ACTIVE_ONLY_REASONS
         buildLock.withLock {
+            if (requestGeneration != disconnectGeneration.get()) return
+            if (requiresActive && !state.value.isActive) {
+                logs.trace(TAG, "skipping $reason -> ${node.name}: tunnel no longer active")
+                return
+            }
             val document = configs.build(node) ?: return
+            // Re-check after potentially blocking DoH resolution in configs.build(): if the
+            // tunnel stopped or failed while building, calling startForegroundService() from a
+            // background coroutine would throw ForegroundServiceStartNotAllowedException.
+            if (requestGeneration != disconnectGeneration.get()) return
+            if (requiresActive && !state.value.isActive) {
+                logs.trace(TAG, "skipping $reason -> ${node.name} after build: tunnel no longer active")
+                return
+            }
             logs.trace(TAG, "connect requested by $reason -> ${node.name}")
             logs.info(R.string.log_connecting_to, node.name, node.protocol.label, node.address)
             MyDropVpnService.start(
@@ -77,7 +105,10 @@ class XrayTunnelController(
                 document.pinnedTag,
                 node.id,
                 node.name,
-            )
+            ).onFailure { error ->
+                val message = error.message ?: error::class.simpleName ?: "Foreground service refused"
+                logs.error(R.string.log_start_failed, message)
+            }
         }
     }
 
@@ -179,11 +210,18 @@ class XrayTunnelController(
         settings?.value?.probeUrl?.takeIf(ProbeTargets::isValidProbeUrl) ?: ProbeTargets.DEFAULT_URL
 
     override fun disconnect() {
+        disconnectGeneration.incrementAndGet()
         MyDropVpnService.stop(context)
     }
 
     private companion object {
         const val TAG = "YumiCore"
+
+        val ACTIVE_ONLY_REASONS = setOf(
+            TunnelLauncher.REASON_CONFIG_RELOAD,
+            TunnelLauncher.REASON_PROVIDER_RULES,
+            TunnelLauncher.REASON_FAILOVER,
+        )
 
         /**
          * Per-candidate budget. They are measured in parallel, so this is how long the whole sweep

@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Short bounded partial wake lock while rebuilding the core on wake/handover so CPU cannot suspend mid-restart. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!--
       Doze does not spare a VpnService. The state machine in DeviceIdleController weighs the

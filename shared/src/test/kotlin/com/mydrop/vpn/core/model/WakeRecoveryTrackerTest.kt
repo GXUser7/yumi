@@ -40,16 +40,42 @@ class WakeRecoveryTrackerTest {
     }
 
     @Test
-    fun `exiting deep device idle requests reset with screen still off`() {
+    fun `exiting deep device idle while screen is off skips reset and defers until screen on`() {
         val tracker = WakeRecoveryTracker()
         tracker.start(screenOn = false, nowMillis = 0L)
+
+        // Repeated overnight Doze maintenance windows must not cycle the core while screen is off.
+        for (cycle in 0 until 3) {
+            val enterAt = 10_000L + cycle * 600_000L
+            val exitAt = enterAt + 60_000L
+            assertEquals(
+                WakeRecoveryTracker.Decision.Skip("entered device idle"),
+                tracker.onDeviceIdleChanged(isIdle = true, nowMillis = enterAt),
+            )
+            assertEquals(
+                WakeRecoveryTracker.Decision.Skip("screen off during device idle exit"),
+                tracker.onDeviceIdleChanged(isIdle = false, nowMillis = exitAt),
+            )
+        }
+
+        // Once the screen actually turns on, the deferred Doze exit triggers a single reset.
+        val wakeDecision = tracker.onScreenOn(nowMillis = 2_000_000L)
+        assertEquals(WakeRecoveryTracker.Decision.Reset("exited device idle before wake"), wakeDecision)
+    }
+
+    @Test
+    fun `exiting deep device idle while screen is already on resets immediately`() {
+        val tracker = WakeRecoveryTracker()
+        tracker.start(screenOn = true, nowMillis = 0L)
 
         assertEquals(
             WakeRecoveryTracker.Decision.Skip("entered device idle"),
             tracker.onDeviceIdleChanged(isIdle = true, nowMillis = 10_000L),
         )
-        val decision = tracker.onDeviceIdleChanged(isIdle = false, nowMillis = 20_000L)
-        assertEquals(WakeRecoveryTracker.Decision.Reset("exited device idle"), decision)
+        assertEquals(
+            WakeRecoveryTracker.Decision.Reset("exited device idle"),
+            tracker.onDeviceIdleChanged(isIdle = false, nowMillis = 20_000L),
+        )
     }
 
     @Test

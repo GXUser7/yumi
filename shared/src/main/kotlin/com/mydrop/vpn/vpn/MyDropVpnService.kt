@@ -56,6 +56,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -161,11 +162,15 @@ class MyDropVpnService : VpnService() {
          */
         private const val DESTROY_LOCK_TIMEOUT_MILLIS = 5_000L
 
-        /** How often a core restarted after a handover is tried before the tunnel gives up. */
-        private const val RESTART_ATTEMPTS = 2
+        /** How often a core restarted after a handover/wake is tried before the tunnel gives up. */
+        private const val RESTART_ATTEMPTS = 4
 
-        /** Long enough for the outgoing core to let go of its loopback ports. */
-        private const val RESTART_RETRY_MILLIS = 750L
+        /** Progressive delays so an outgoing core can release loopback ports even under CPU throttling. */
+        private val RESTART_BACKOFF_MILLIS = longArrayOf(750L, 1_500L, 3_000L)
+
+        /** Short ceiling for the partial wake lock guarding a core restart during sleep/Doze. */
+        private const val RESET_WAKELOCK_TIMEOUT_MILLIS = 15_000L
+        private const val RESET_WAKELOCK_TAG = "com.mydrop.vpn:core_reset"
 
         /** Advertised to applications; see [establishTunnel] for why the value does not matter. */
 
@@ -294,7 +299,7 @@ class MyDropVpnService : VpnService() {
         fun refreshForegroundType() {
             val service = live ?: return
             service.interfaceHandler.post {
-                if (_state.value.isActive) {
+                if (service.foregroundActive && _state.value.isActive) {
                     service.startForegroundNotification()
                 }
             }
@@ -310,6 +315,7 @@ class MyDropVpnService : VpnService() {
          */
         fun noteNode(nodeId: String, nodeName: String) {
             val service = live ?: return
+            if (!_state.value.isActive) return
             service.nodeId = nodeId
             service.nodeName = nodeName
             if (_state.value is VpnState.Connected) {
@@ -324,7 +330,7 @@ class MyDropVpnService : VpnService() {
             pinnedTag: String,
             nodeId: String,
             nodeName: String,
-        ) {
+        ): Result<Unit> {
             val intent = Intent(context, MyDropVpnService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_CONFIG, config)
@@ -332,7 +338,17 @@ class MyDropVpnService : VpnService() {
                 putExtra(EXTRA_NODE_ID, nodeId)
                 putExtra(EXTRA_NODE_NAME, nodeName)
             }
-            context.startForegroundService(intent)
+            return runCatching {
+                context.startForegroundService(intent)
+                Unit
+            }.onFailure { error ->
+                val message = error.message ?: error::class.simpleName ?: "Foreground service refused"
+                runCatching { android.util.Log.e("MyDropVpn", "startForegroundService refused: $message", error) }
+                val activeService = live
+                if (activeService == null || !activeService.foregroundActive) {
+                    _state.value = VpnState.Failed(nodeId.ifEmpty { null }, message)
+                }
+            }
         }
 
         /**
@@ -354,16 +370,24 @@ class MyDropVpnService : VpnService() {
         }
 
         fun stop(context: Context) {
-            context.startService(
-                Intent(context, MyDropVpnService::class.java).apply { action = ACTION_STOP },
-            )
+            runCatching {
+                context.startService(
+                    Intent(context, MyDropVpnService::class.java).apply { action = ACTION_STOP },
+                )
+            }
         }
     }
 
     /** The document a running core was started from, and the outbound it was pinned to. */
     private data class RunningConfig(val json: String, val pinnedTag: String)
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        val message = throwable.message ?: throwable::class.simpleName ?: "unknown error"
+        runCatching { logs.error(R.string.log_start_failed, message) }
+        runCatching { android.util.Log.e("MyDropVpn", "uncaught service coroutine error", throwable) }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
 
     /**
      * Serialises everything that brings the core up or down. Two taps in the server list used to
@@ -442,8 +466,8 @@ class MyDropVpnService : VpnService() {
      * one the tunnel is already carrying rather than whatever the settings happen to say now.
      */
     private var runningConfig: RunningConfig? = null
-    private var nodeId: String = ""
-    private var nodeName: String = ""
+    @Volatile private var nodeId: String = ""
+    @Volatile private var nodeName: String = ""
 
     /**
      * Traffic that earlier cores in this session moved.
@@ -530,6 +554,8 @@ class MyDropVpnService : VpnService() {
     private val strings by lazy { (application as MyDropApplication).container.strings }
 
     @Volatile private var locationFgsActive = false
+    @Volatile private var foregroundActive = false
+    private val lastStartId = AtomicInteger(-1)
 
     // ------------------------------------------------------------ Lifecycle
 
@@ -558,6 +584,7 @@ class MyDropVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId.set(startId)
         logs.trace(
             NATIVE_TAG,
             "onStartCommand #${hashCode()} action=${intent?.action ?: "(none)"} " +
@@ -572,10 +599,12 @@ class MyDropVpnService : VpnService() {
             ACTION_START -> {
                 val config = intent.getStringExtra(EXTRA_CONFIG)
                 if (config.isNullOrEmpty()) {
-                    startForegroundNotification()
                     _state.value = VpnState.Failed(null, strings.get(R.string.error_empty_config))
-                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    if (startForegroundNotification(allowWhileDisconnecting = true)) {
+                        foregroundActive = false
+                        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                        stopSelfSafely(startId)
+                    }
                     return START_NOT_STICKY
                 }
                 pendingConnect?.cancel()
@@ -584,7 +613,9 @@ class MyDropVpnService : VpnService() {
                 // than from whatever a later request has since overwritten them with.
                 nodeId = intent.getStringExtra(EXTRA_NODE_ID).orEmpty()
                 nodeName = intent.getStringExtra(EXTRA_NODE_NAME).orEmpty()
-                startForegroundNotification()
+                if (!startForegroundNotification(allowWhileDisconnecting = true)) {
+                    return START_NOT_STICKY
+                }
                 startTunnel(
                     config = config,
                     pinnedTag = intent.getStringExtra(EXTRA_PINNED_TAG).orEmpty(),
@@ -595,14 +626,14 @@ class MyDropVpnService : VpnService() {
 
             ACTION_CONNECT -> {
                 val source = ConnectSource.fromWire(intent.getStringExtra(EXTRA_CONNECT_SOURCE))
-                return startFromStoredProfile(source)
+                return startFromStoredProfile(source, startId)
             }
 
             // Anything else is Android starting the service on its own initiative: Always-on VPN
             // turning the tunnel on at boot or on network change, and the restart START_STICKY
             // asks for after the process is killed. Neither carries our extras, so there is no
             // configuration to read — it has to be rebuilt from the stored profile.
-            else -> return startFromStoredProfile(ConnectSource.System)
+            else -> return startFromStoredProfile(ConnectSource.System, startId)
         }
         return START_STICKY
     }
@@ -616,13 +647,24 @@ class MyDropVpnService : VpnService() {
      * state to Connecting immediately gives the widget and Quick Settings tile instant visual
      * feedback and lets a second tap cancel an in-flight fastest-server sweep cleanly.
      */
-    private fun startFromStoredProfile(source: ConnectSource): Int {
+    private fun startFromStoredProfile(source: ConnectSource, startId: Int): Int {
+        if (_state.value is VpnState.Disconnecting) {
+            return START_NOT_STICKY
+        }
         val started = ensurePendingConnect().start(source)
         if (!started) {
-            // Even when a duplicate connect arrives while already active or disconnecting, every
-            // `startForegroundService()` delivery must still call `startForeground()` promptly.
-            startForegroundNotification()
-            return if (_state.value is VpnState.Disconnecting) START_NOT_STICKY else START_STICKY
+            if (_state.value is VpnState.Disconnecting) {
+                return START_NOT_STICKY
+            }
+            // Even when a duplicate connect arrives while already active, satisfy
+            // `startForeground()` for `startForegroundService()` deliveries.
+            return if (startForegroundNotification()) START_STICKY else START_NOT_STICKY
+        }
+        if (!foregroundActive) {
+            connectRequests.incrementAndGet()
+            pendingConnect?.cancel()
+            stopSelfSafely(startId)
+            return START_NOT_STICKY
         }
         return START_STICKY
     }
@@ -743,8 +785,9 @@ class MyDropVpnService : VpnService() {
                 }
             }
             setLocationFgsActive(false)
+            foregroundActive = false
             ServiceCompat.stopForeground(this@MyDropVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelfSafely()
         }
         if (shouldOpenApp) {
             openLauncherActivitySafely()
@@ -768,31 +811,67 @@ class MyDropVpnService : VpnService() {
      * The one teardown that cannot queue behind the lock, so it takes it the only way it can.
      *
      * Every other path into [stopTunnel] goes through [stopTunnelWhenIdle], which waits its turn.
-     * This one used to call it directly and off the lock — and `onDestroy` runs on the main thread
-     * while [startTunnel] runs on IO, so a service destroyed mid-connect had two threads in the
-     * core at once: one starting it, one closing the descriptor and nulling the fields underneath.
-     *
-     * `runBlocking` on the main thread is not free and is not usually the answer. Here it is: the
-     * work inside the lock is a stop, the system is already tearing the process down, and the
-     * alternative is a race against native code. The timeout is what keeps a wedged core from
-     * turning a teardown into an ANR — past it, the stop proceeds unsynchronised, which is exactly
-     * where this started but only after five seconds of trying to do better.
+     * Cancelling [scope] first wakes any retry `delay()` holding [tunnelLock]; if the lock still
+     * does not release within [DESTROY_LOCK_TIMEOUT_MILLIS] (e.g. a wedged native core), platform
+     * resources are torn down without blocking the main thread on `XrayCore.stop()`, preventing an
+     * ANR on service destruction.
      */
     override fun onDestroy() {
         logs.trace(NATIVE_TAG, "service onDestroy #${hashCode()}")
         if (live === this) live = null
         connectRequests.incrementAndGet()
         pendingConnect?.cancel()
+        stopTrafficPolling()
+        scope.cancel()
         val orderly = runBlocking {
-            withTimeoutOrNull(DESTROY_LOCK_TIMEOUT_MILLIS) { tunnelLock.withLock { stopTunnel() } }
+            withTimeoutOrNull(DESTROY_LOCK_TIMEOUT_MILLIS) {
+                tunnelLock.withLock { stopTunnel(fromDestroy = true) }
+            }
         }
         if (orderly == null) {
-            logs.trace(NATIVE_TAG, "teardown could not take the lock in time, stopping anyway")
-            stopTunnel()
+            logs.trace(NATIVE_TAG, "teardown could not take the lock in time, forcing non-blocking cleanup")
+            forceTeardownOnDestroyTimeout()
         }
         setLocationFgsActive(false)
-        scope.cancel()
+        foregroundActive = false
         super.onDestroy()
+    }
+
+    private fun forceTeardownOnDestroyTimeout() {
+        val failure = _state.value as? VpnState.Failed
+        statusGeneration.incrementAndGet()
+        stopTrafficPolling()
+        XrayCore.setLogger(null)
+        stopDefaultInterfaceMonitor()
+        stopWakeMonitor()
+        runningConfig = null
+        coreGenerations.reset()
+        coreChatter.reset()
+        guardRateLimiter.reset()
+
+        runCatching { tunDescriptor?.close() }
+        tunDescriptor = null
+        tunAppRules = null
+        tunLockdownEnabled = null
+        tunUidPolicy = null
+
+        carriedUploadBytes = 0
+        carriedDownloadBytes = 0
+        lastUploadBytes = 0
+        lastDownloadBytes = 0
+        sessionStartedAtMillis = 0
+        _traffic.value = TrafficStats.Zero
+        _coreDelays.value = emptyMap()
+        _state.value = failure ?: VpnState.Disconnected
+        setLocationFgsActive(false)
+        foregroundActive = false
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+
+        // Avoid blocking the main thread in onDestroy() if Go's stop mutex is wedged.
+        Thread({ runCatching { XrayCore.stop() } }, "yumi-destroy-core-stop").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     /**
@@ -945,7 +1024,7 @@ class MyDropVpnService : VpnService() {
                     // device.
                     android.util.Log.e("MyDropVpn", "core failed to start: $message", error)
                     _state.value = VpnState.Failed(nodeId, message)
-                    stopTunnel()
+                    stopTunnel(expectedRequest = request)
                 }
             }
         }
@@ -971,16 +1050,30 @@ class MyDropVpnService : VpnService() {
         scope.launch {
             tunnelLock.withLock {
                 if (stopRequest != connectRequests.get()) return@withLock
-                stopTunnel(forceStopSelfWhenDisconnected = true)
+                stopTunnel(forceStopSelfWhenDisconnected = true, expectedRequest = stopRequest)
             }
         }
     }
 
-    private fun stopTunnel(forceStopSelfWhenDisconnected: Boolean = false) {
+    private fun stopSelfSafely(startId: Int = lastStartId.get()) {
+        if (startId > 0) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
+    }
+
+    private fun stopTunnel(
+        forceStopSelfWhenDisconnected: Boolean = false,
+        expectedRequest: Long? = null,
+        fromDestroy: Boolean = false,
+    ) {
+        val superseded = !fromDestroy && expectedRequest != null && expectedRequest != connectRequests.get()
         if (_state.value is VpnState.Disconnected) {
-            if (forceStopSelfWhenDisconnected) {
+            if (forceStopSelfWhenDisconnected && !superseded) {
+                foregroundActive = false
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                if (!fromDestroy) stopSelfSafely(lastStartId.get())
             }
             return
         }
@@ -1022,8 +1115,13 @@ class MyDropVpnService : VpnService() {
         _state.value = failure ?: VpnState.Disconnected
         setLocationFgsActive(false)
 
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        val supersededAfterStop =
+            !fromDestroy && expectedRequest != null && expectedRequest != connectRequests.get()
+        if (!supersededAfterStop) {
+            foregroundActive = false
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            if (!fromDestroy) stopSelfSafely(lastStartId.get())
+        }
     }
 
 
@@ -1298,7 +1396,7 @@ class MyDropVpnService : VpnService() {
                         val decision = synchronized(wakeRecovery) {
                             wakeRecovery.onDeviceIdleChanged(idle, now)
                         }
-                        if (idle) return
+                        if (idle || !_screenOn.value) return
                         handleWakeDecision(decision)
                     }
                 }
@@ -1452,88 +1550,130 @@ class MyDropVpnService : VpnService() {
      * outgoing core needs, and after that it fails the way a failed start does: said, on screen,
      * with the reason.
      */
+    private fun acquireResetWakeLock(): PowerManager.WakeLock? = runCatching {
+        getSystemService(PowerManager::class.java)
+            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, RESET_WAKELOCK_TAG)
+            ?.apply {
+                setReferenceCounted(false)
+                acquire(RESET_WAKELOCK_TIMEOUT_MILLIS)
+            }
+    }.getOrNull()
+
+    private fun releaseWakeLockSafely(wakeLock: PowerManager.WakeLock?) {
+        if (wakeLock == null) return
+        runCatching {
+            if (wakeLock.isHeld) wakeLock.release()
+        }
+    }
+
     private fun resetCoreNetwork(
         reason: String = "handover",
         notifyWatchdog: Boolean = false,
         rebuildTun: Boolean = false,
     ) {
-        scope.launch {
-            tunnelLock.withLock {
-                if (!XrayCore.running) return@withLock
-                if (rebuildTun && !LockdownBypassPolicy.needsTunRebuild(tunLockdownEnabled, currentLockdownEnabled())) {
-                    return@withLock
-                }
-                val existingDescriptor = tunDescriptor ?: return@withLock
-                val config = runningConfig ?: return@withLock
-                val activeTag = XrayCore.activeOutbound.ifBlank { config.pinnedTag }
-
-                stopTrafficPolling()
-                carriedUploadBytes += lastUploadBytes
-                carriedDownloadBytes += lastDownloadBytes
-                lastUploadBytes = 0
-                lastDownloadBytes = 0
-
-                runCatching { XrayCore.stop() }
-                val descriptor = if (rebuildTun) {
-                    val built = runCatching { tunnelFor() }
-                    built.exceptionOrNull()?.let { error ->
-                        val message = error.message
-                            ?: error::class.simpleName
-                            ?: strings.get(R.string.error_core_start_failed)
-                        logs.error(R.string.log_start_failed, message)
-                        android.util.Log.e("MyDropVpn", "tunnel rebuild after $reason failed", error)
-                        _state.value = VpnState.Failed(nodeId, message)
-                        stopTunnel()
+        if (!scope.isActive) return
+        val wakeLock = acquireResetWakeLock()
+        val job = scope.launch {
+            try {
+                tunnelLock.withLock {
+                    if (!XrayCore.running) return@withLock
+                    if (rebuildTun && !LockdownBypassPolicy.needsTunRebuild(tunLockdownEnabled, currentLockdownEnabled())) {
                         return@withLock
                     }
-                    built.getOrThrow()
-                } else {
-                    existingDescriptor
-                }
-                val uidPolicy = tunUidPolicy ?: return@withLock
-                var attempt = 0
-                var failure: Throwable?
-                do {
-                    if (attempt > 0) delay(RESTART_RETRY_MILLIS)
-                    attempt++
-                    failure = runCatching {
-                        XrayCore.start(
-                            config.json,
-                            descriptor.fd,
-                            activeTag,
-                            ::protectSocket,
-                            uidPolicy::allowConnection,
-                        )
-                    }.exceptionOrNull()
-                    if (failure != null) {
-                        logs.trace(
-                            NATIVE_TAG,
-                            "core restart after $reason failed " +
-                                "(attempt $attempt): ${failure.message}",
-                        )
-                    }
-                } while (failure != null && attempt < RESTART_ATTEMPTS)
+                    val existingDescriptor = tunDescriptor ?: return@withLock
+                    val config = runningConfig ?: return@withLock
+                    if (!rebuildTun && tunUidPolicy == null) return@withLock
+                    val requestBeforeReset = connectRequests.get()
+                    val activeTag = XrayCore.activeOutbound.ifBlank { config.pinnedTag }
 
-                if (failure == null) {
-                    runningConfig = config.copy(pinnedTag = activeTag)
-                    synchronized(wakeRecovery) {
-                        wakeRecovery.onCoreReset(SystemClock.elapsedRealtime())
-                    }
-                    startTrafficPolling()
-                    if (notifyWatchdog) {
-                        _handovers.tryEmit(reason)
-                    }
-                    return@withLock
-                }
+                    stopTrafficPolling()
+                    carriedUploadBytes += lastUploadBytes
+                    carriedDownloadBytes += lastDownloadBytes
+                    lastUploadBytes = 0
+                    lastDownloadBytes = 0
 
-                val message = failure.message
-                    ?: failure::class.simpleName
-                    ?: strings.get(R.string.error_core_start_failed)
-                logs.error(R.string.log_start_failed, message)
-                android.util.Log.e("MyDropVpn", "core failed to restart after $reason", failure)
-                _state.value = VpnState.Failed(nodeId, message)
-                stopTunnel()
+                    runCatching { XrayCore.stop() }.onFailure { err ->
+                        logs.trace(NATIVE_TAG, "core stop before $reason restart failed: ${err.message}")
+                    }
+                    val descriptor = if (rebuildTun) {
+                        val built = runCatching { tunnelFor() }
+                        built.exceptionOrNull()?.let { error ->
+                            val message = error.message
+                                ?: error::class.simpleName
+                                ?: strings.get(R.string.error_core_start_failed)
+                            logs.error(R.string.log_start_failed, message)
+                            android.util.Log.e("MyDropVpn", "tunnel rebuild after $reason failed", error)
+                            _state.value = VpnState.Failed(nodeId, message)
+                            stopTunnel(expectedRequest = requestBeforeReset)
+                            return@withLock
+                        }
+                        built.getOrThrow()
+                    } else {
+                        existingDescriptor
+                    }
+                    val uidPolicy = tunUidPolicy ?: run {
+                        val message = "Split-tunnel UID policy is not initialized"
+                        logs.error(R.string.log_start_failed, message)
+                        _state.value = VpnState.Failed(nodeId, message)
+                        stopTunnel(expectedRequest = requestBeforeReset)
+                        return@withLock
+                    }
+                    var attempt = 0
+                    var failure: Throwable?
+                    do {
+                        if (attempt > 0) {
+                            val backoff = RESTART_BACKOFF_MILLIS[
+                                (attempt - 1).coerceAtMost(RESTART_BACKOFF_MILLIS.lastIndex),
+                            ]
+                            delay(backoff)
+                        }
+                        attempt++
+                        failure = runCatching {
+                            XrayCore.start(
+                                config.json,
+                                descriptor.fd,
+                                activeTag,
+                                ::protectSocket,
+                                uidPolicy::allowConnection,
+                            )
+                        }.exceptionOrNull()
+                        if (failure != null) {
+                            logs.trace(
+                                NATIVE_TAG,
+                                "core restart after $reason failed " +
+                                    "(attempt $attempt/$RESTART_ATTEMPTS): ${failure.message}",
+                            )
+                        }
+                    } while (failure != null && attempt < RESTART_ATTEMPTS)
+
+                    if (failure == null) {
+                        runningConfig = config.copy(pinnedTag = activeTag)
+                        synchronized(wakeRecovery) {
+                            wakeRecovery.onCoreReset(SystemClock.elapsedRealtime())
+                        }
+                        startTrafficPolling()
+                        if (notifyWatchdog && _screenOn.value) {
+                            _handovers.tryEmit(reason)
+                        }
+                        return@withLock
+                    }
+
+                    val message = failure.message
+                        ?: failure::class.simpleName
+                        ?: strings.get(R.string.error_core_start_failed)
+                    logs.error(R.string.log_start_failed, message)
+                    android.util.Log.e("MyDropVpn", "core failed to restart after $reason", failure)
+                    _state.value = VpnState.Failed(nodeId, message)
+                    stopTunnel(expectedRequest = requestBeforeReset)
+                }
+            } finally {
+                releaseWakeLockSafely(wakeLock)
             }
+        }
+        if (job.isCompleted) {
+            releaseWakeLockSafely(wakeLock)
+        } else {
+            job.invokeOnCompletion { releaseWakeLockSafely(wakeLock) }
         }
     }
 
@@ -1936,7 +2076,24 @@ class MyDropVpnService : VpnService() {
         info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
     }.getOrDefault(false)
 
-    private fun startForegroundNotification() {
+    private fun handleForegroundStartRefused(error: Throwable) {
+        val message = error.message
+            ?: error::class.simpleName
+            ?: strings.get(R.string.error_core_start_failed)
+        logs.error(R.string.log_start_failed, message)
+        android.util.Log.e("MyDropVpn", "startForeground refused: $message", error)
+        setLocationFgsActive(false)
+        foregroundActive = false
+        connectRequests.incrementAndGet()
+        pendingConnect?.cancel()
+        _state.value = VpnState.Failed(nodeId.ifEmpty { null }, message)
+        stopSelfSafely()
+    }
+
+    private fun startForegroundNotification(allowWhileDisconnecting: Boolean = false): Boolean {
+        if (!allowWhileDisconnecting && _state.value is VpnState.Disconnecting) {
+            return false
+        }
         val container = (application as MyDropApplication).container
         val geoEnabled = container.settings.value.geoZonesActive
         val hasLocPerm = hasAnyLocationPermission()
@@ -1956,8 +2113,9 @@ class MyDropVpnService : VpnService() {
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
                                 ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
                         )
+                        foregroundActive = true
                         setLocationFgsActive(true)
-                        return
+                        return true
                     } catch (error: SecurityException) {
                         logs.trace(
                             NATIVE_TAG,
@@ -1970,13 +2128,23 @@ class MyDropVpnService : VpnService() {
                         )
                     }
                 }
-                ServiceCompat.startForeground(
-                    this,
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-                )
-                setLocationFgsActive(false)
+                return try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                    )
+                    foregroundActive = true
+                    setLocationFgsActive(false)
+                    true
+                } catch (error: SecurityException) {
+                    handleForegroundStartRefused(error)
+                    false
+                } catch (error: IllegalStateException) {
+                    handleForegroundStartRefused(error)
+                    false
+                }
             }
 
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
@@ -1988,8 +2156,9 @@ class MyDropVpnService : VpnService() {
                             notification,
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
                         )
+                        foregroundActive = true
                         setLocationFgsActive(true)
-                        return
+                        return true
                     } catch (error: SecurityException) {
                         logs.trace(
                             NATIVE_TAG,
@@ -2002,19 +2171,45 @@ class MyDropVpnService : VpnService() {
                         )
                     }
                 }
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
-                setLocationFgsActive(false)
+                return try {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+                    foregroundActive = true
+                    setLocationFgsActive(false)
+                    true
+                } catch (error: SecurityException) {
+                    handleForegroundStartRefused(error)
+                    false
+                } catch (error: IllegalStateException) {
+                    handleForegroundStartRefused(error)
+                    false
+                }
             }
 
             else -> {
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
-                setLocationFgsActive(geoEnabled && hasLocPerm)
+                return try {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+                    foregroundActive = true
+                    setLocationFgsActive(geoEnabled && hasLocPerm)
+                    true
+                } catch (error: SecurityException) {
+                    handleForegroundStartRefused(error)
+                    false
+                } catch (error: IllegalStateException) {
+                    handleForegroundStartRefused(error)
+                    false
+                }
             }
         }
     }
 
     private fun updateNotification() {
-        startForegroundNotification()
+        if (!foregroundActive || !_state.value.isActive) return
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java) ?: return
+            manager.notify(NOTIFICATION_ID, buildNotification())
+        }.onFailure { error ->
+            logs.trace(NATIVE_TAG, "notification update failed: ${error.message}")
+        }
     }
 
 }

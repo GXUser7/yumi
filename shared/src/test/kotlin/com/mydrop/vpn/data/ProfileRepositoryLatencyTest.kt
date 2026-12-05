@@ -3,6 +3,7 @@ package com.mydrop.vpn.data
 import com.mydrop.vpn.core.model.LatencyResult
 import com.mydrop.vpn.core.model.ProxyNode
 import com.mydrop.vpn.core.model.ProxySettings
+import com.mydrop.vpn.core.model.Subscription
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -90,5 +91,41 @@ class ProfileRepositoryLatencyTest {
             repo.flush()
             awaitFile(file) { it.contains("\"millis\": 77") }
             assertTrue(file.exists())
+        }
+
+    @Test
+    fun `applySubscriptionUpdate prunes retired latencies and preserves surviving nodes in O(N)`() =
+        withScope { scope ->
+            val dir = folder.newFolder()
+            val repo = ProfileRepository(
+                filesDir = dir,
+                scope = scope,
+                saveDebounceMillis = 60_000L,
+            )
+            val subId = "big-sub"
+            repo.addSubscription(Subscription(id = subId, name = "Big", url = "https://example.com/big"))
+
+            val initialNodes = (0 until 1_000).map { i ->
+                node("srv-$i").copy(subscriptionId = subId)
+            }
+            repo.applySubscriptionUpdate(subId, initialNodes, null, null, null)
+            repo.selectNode("srv-750")
+            repo.recordLatencies(
+                (0 until 1_000).map { i -> LatencyResult("srv-$i", 20 + i, 1_000L, false) },
+            )
+
+            // Replace first 500 nodes with new ids, keep 500..999.
+            val refreshedNodes = (500 until 1_500).map { i ->
+                node("srv-$i").copy(subscriptionId = subId)
+            }
+            val (added, removed) = repo.applySubscriptionUpdate(subId, refreshedNodes, null, null, null)
+
+            assertEquals(500, added)
+            assertEquals(500, removed)
+            assertEquals("srv-750", repo.state.value.selectedNodeId)
+            assertEquals(500, repo.state.value.latencies.size)
+            assertFalse(repo.state.value.latencies.containsKey("srv-499"))
+            assertEquals(520, repo.state.value.latencies["srv-500"]?.millis)
+            assertEquals(1019, repo.state.value.latencies["srv-999"]?.millis)
         }
 }

@@ -121,12 +121,13 @@ class ProfileRepository(
         if (stored.size != stored.distinctBy { it.id }.size) {
             updateUrgent { current ->
                 val repaired = current.nodes.distinctById()
+                val repairedIds = repaired.mapTo(HashSet(repaired.size)) { it.id }
                 current.copy(
                     nodes = repaired,
                     selectedNodeId = current.selectedNodeId
-                        ?.takeIf { id -> repaired.any { it.id == id } }
+                        ?.takeIf { it in repairedIds }
                         ?: repaired.firstOrNull()?.id,
-                    latencies = current.latencies.filterKeys { id -> repaired.any { it.id == id } },
+                    latencies = current.latencies.filterKeys { it in repairedIds },
                 )
             }
         }
@@ -176,13 +177,14 @@ class ProfileRepository(
         if (store.value.subscriptions.none { it.id == DEMO_SUBSCRIPTION_ID }) return
         updateUrgent { current ->
             val remaining = current.nodes.filterNot { it.subscriptionId == DEMO_SUBSCRIPTION_ID }
+            val remainingIds = remaining.mapTo(HashSet(remaining.size)) { it.id }
             current.copy(
                 nodes = remaining,
                 subscriptions = current.subscriptions.filterNot { it.id == DEMO_SUBSCRIPTION_ID },
                 selectedNodeId = current.selectedNodeId
-                    ?.takeIf { id -> remaining.any { it.id == id } }
+                    ?.takeIf { it in remainingIds }
                     ?: remaining.firstOrNull()?.id,
-                latencies = current.latencies.filterKeys { id -> remaining.any { it.id == id } },
+                latencies = current.latencies.filterKeys { it in remainingIds },
             )
         }
     }
@@ -196,9 +198,16 @@ class ProfileRepository(
     fun addNodes(newNodes: List<ProxyNode>) = updateUrgent { current ->
         // Re-adding a known server refreshes its metadata rather than duplicating the row.
         val merged = current.nodes.toMutableList()
+        val indexById = HashMap<String, Int>(merged.size + newNodes.size)
+        merged.forEachIndexed { i, node -> indexById.putIfAbsent(node.id, i) }
         newNodes.forEach { node ->
-            val index = merged.indexOfFirst { it.id == node.id }
-            if (index >= 0) merged[index] = node else merged += node
+            val index = indexById[node.id]
+            if (index != null) {
+                merged[index] = node
+            } else {
+                indexById[node.id] = merged.size
+                merged += node
+            }
         }
         current.copy(
             nodes = merged.distinctById(),
@@ -324,13 +333,14 @@ class ProfileRepository(
             val fetched = fetchedNodes.distinctById()
 
             val previous = current.nodes.filter { it.subscriptionId == subscriptionId }
-            val previousIds = previous.map { it.id }.toSet()
-            val fetchedIds = fetched.map { it.id }.toSet()
-            added = (fetchedIds - previousIds).size
-            removed = (previousIds - fetchedIds).size
+            val previousIds = previous.mapTo(HashSet(previous.size)) { it.id }
+            val fetchedIds = fetched.mapTo(HashSet(fetched.size)) { it.id }
+            added = fetchedIds.count { it !in previousIds }
+            removed = previousIds.count { it !in fetchedIds }
 
             val others = current.nodes.filterNot { it.subscriptionId == subscriptionId }
             val nodes = (others + fetched).distinctById()
+            val nodeIds = nodes.mapTo(HashSet(nodes.size)) { it.id }
 
             current.copy(
                 nodes = nodes,
@@ -355,8 +365,8 @@ class ProfileRepository(
                         )
                     }
                 },
-                selectedNodeId = survivingSelection(current, nodes),
-                latencies = current.latencies.filterKeys { id -> nodes.any { it.id == id } },
+                selectedNodeId = survivingSelection(current, nodes, nodeIds),
+                latencies = current.latencies.filterKeys { it in nodeIds },
             )
         }
         return added to removed
@@ -380,9 +390,13 @@ class ProfileRepository(
      * the same refresh gets the old behaviour — but it cannot pick the wrong server, only fail to
      * find the right one.
      */
-    private fun survivingSelection(current: ProfileState, nodes: List<ProxyNode>): String? {
+    private fun survivingSelection(
+        current: ProfileState,
+        nodes: List<ProxyNode>,
+        nodeIds: Set<String>,
+    ): String? {
         val selectedId = current.selectedNodeId ?: return nodes.firstOrNull()?.id
-        if (nodes.any { it.id == selectedId }) return selectedId
+        if (selectedId in nodeIds) return selectedId
 
         val was = current.nodes.firstOrNull { it.id == selectedId }
         val sameName = was?.let { previous ->

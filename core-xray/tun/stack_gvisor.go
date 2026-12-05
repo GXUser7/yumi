@@ -91,6 +91,7 @@ func (t *stackGVisor) Start() error {
 
 	ipStack, err := createStack(ep)
 	if err != nil {
+		ep.Close()
 		return err
 	}
 
@@ -168,9 +169,17 @@ func (t *stackGVisor) Close() error {
 	t.mu.Lock()
 	udpForwarder := t.udpForwarder
 	if t.closed || t.stack == nil {
+		ep := t.endpoint
+		wasClosed := t.closed
+		t.closed = true
 		t.mu.Unlock()
 		if udpForwarder != nil {
 			udpForwarder.CloseAll()
+		}
+		if !wasClosed && ep != nil {
+			ep.Attach(nil)
+			ep.Wait()
+			ep.Close()
 		}
 		return nil
 	}
@@ -184,13 +193,14 @@ func (t *stackGVisor) Close() error {
 	}
 	if ep != nil {
 		ep.Attach(nil)
+		ep.Wait()
 	}
 	s.Close()
 	for _, endpoint := range s.CleanupEndpoints() {
 		endpoint.Abort()
 	}
-	// RemoveNIC inside Wait() closes qDisc and drains its dispatcher goroutine without closing
-	// the caller-owned TUN file descriptor.
+	// RemoveNIC inside Wait() closes qDisc, drains its dispatcher goroutine, and closes the
+	// endpoint's internal stopfd without closing the caller-owned TUN file descriptor.
 	s.Wait()
 	return nil
 }

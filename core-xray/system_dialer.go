@@ -159,6 +159,36 @@ func bindCoreInstance(inst *core.Instance, genCtx context.Context, pinnedTag str
 	coreLifecycleMu.Unlock()
 }
 
+// unbindCoreInstance removes a stopped or failed *core.Instance from yumiInstances and
+// yumiInstanceOrder immediately so closed router/geo/DNS tables are eligible for GC instead
+// of remaining pinned across Doze wake/handover restarts.
+func unbindCoreInstance(inst *core.Instance) {
+	if inst == nil {
+		return
+	}
+	coreLifecycleMu.Lock()
+	delete(yumiInstances, inst)
+	if activeCoreInstance == inst {
+		activeCoreInstance = nil
+	}
+	for i, existing := range yumiInstanceOrder {
+		if existing == inst {
+			copy(yumiInstanceOrder[i:], yumiInstanceOrder[i+1:])
+			yumiInstanceOrder[len(yumiInstanceOrder)-1] = nil
+			yumiInstanceOrder = yumiInstanceOrder[:len(yumiInstanceOrder)-1]
+			break
+		}
+	}
+	coreLifecycleMu.Unlock()
+}
+
+func trackedCoreInstanceCount() int {
+	coreLifecycleMu.RLock()
+	n := len(yumiInstances)
+	coreLifecycleMu.RUnlock()
+	return n
+}
+
 func setCorePinnedTag(tag string) {
 	coreLifecycleMu.Lock()
 	activePinnedTag = tag

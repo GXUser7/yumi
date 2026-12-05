@@ -84,6 +84,12 @@ class WakeRecoveryTracker(
             return Decision.Skip("entered device idle")
         }
         if (!sawDeviceIdle) return Decision.Skip("not returning from device idle")
+        if (!screenOn) {
+            // Silent Doze maintenance window while the screen is still off: keep
+            // `sawDeviceIdle = true` so the core resets once when the screen turns on
+            // instead of cycling repeatedly overnight and waking the failover watchdog.
+            return Decision.Skip("screen off during device idle exit")
+        }
         sawDeviceIdle = false
 
         if (inCooldown(nowMillis)) return Decision.Skip("cooldown")

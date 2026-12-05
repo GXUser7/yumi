@@ -194,4 +194,33 @@ class CoreChatterTest {
         assertTrue(after.write)
         assertEquals("a reset must not carry the old window's arrears", 0, after.suppressed)
     }
+
+    @Test
+    fun `concurrent admit calls account for every line without losing drops`() {
+        val concurrent = CoreChatter(perSecond = 0, burst = 100)
+        val threads = 8
+        val callsPerThread = 200
+        val now = 1_000_000L
+        val written = java.util.concurrent.atomic.AtomicInteger(0)
+        val suppressed = java.util.concurrent.atomic.AtomicInteger(0)
+        val workers = (0 until threads).map {
+            Thread {
+                repeat(callsPerThread) {
+                    val v = concurrent.admit(now)
+                    if (v.write) written.incrementAndGet()
+                    suppressed.addAndGet(v.suppressed)
+                }
+            }
+        }
+        workers.forEach(Thread::start)
+        workers.forEach(Thread::join)
+
+        // Advance one window to flush all drops from the concurrent burst.
+        val rollover = concurrent.admit(now + CoreChatter.WINDOW_MILLIS)
+        suppressed.addAndGet(rollover.suppressed)
+
+        val total = threads * callsPerThread
+        assertEquals(100, written.get())
+        assertEquals(total - 100, suppressed.get())
+    }
 }

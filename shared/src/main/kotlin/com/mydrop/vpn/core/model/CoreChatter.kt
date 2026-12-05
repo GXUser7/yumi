@@ -50,6 +50,8 @@ class CoreChatter(
     private val windowMillis: Long = WINDOW_MILLIS,
 ) {
 
+    private val lock = Any()
+
     /** Fractional, because a refill of sixty a second must survive being asked every few millis. */
     private var tokens = burst.toDouble()
     private var refilledAtMillis = UNSTARTED
@@ -63,9 +65,9 @@ class CoreChatter(
      */
     data class Verdict(val write: Boolean, val suppressed: Int)
 
-    /** Whether one line from the core may be written now. */
-    fun admit(nowMillis: Long): Verdict {
-        refill(nowMillis)
+    /** Whether one line from the core may be written now. Thread-safe across Go logger threads. */
+    fun admit(nowMillis: Long): Verdict = synchronized(lock) {
+        refillLocked(nowMillis)
 
         // Also the first call, when the window has never started: nowMillis is far past zero.
         val hidden = if (windowStartMillis == UNSTARTED || nowMillis - windowStartMillis >= windowMillis) {
@@ -77,16 +79,16 @@ class CoreChatter(
 
         if (tokens >= 1.0) {
             tokens -= 1.0
-            return Verdict(write = true, suppressed = hidden)
+            return@synchronized Verdict(write = true, suppressed = hidden)
         }
         dropped++
         // A rollover that lands on a dropped line still has to report: the count belongs to the
         // window that ended, not to whichever line happens to be admitted next, and a storm can
         // run for whole windows without a single line getting through.
-        return Verdict(write = false, suppressed = hidden)
+        return@synchronized Verdict(write = false, suppressed = hidden)
     }
 
-    private fun refill(nowMillis: Long) {
+    private fun refillLocked(nowMillis: Long) {
         if (refilledAtMillis == UNSTARTED) {
             refilledAtMillis = nowMillis
             return
@@ -100,7 +102,7 @@ class CoreChatter(
     }
 
     /** Forgotten along with the core that was shouting. */
-    fun reset() {
+    fun reset() = synchronized(lock) {
         tokens = burst.toDouble()
         refilledAtMillis = UNSTARTED
         windowStartMillis = UNSTARTED

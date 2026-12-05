@@ -60,14 +60,17 @@ class FailoverWatchdog(
     private val launcher: TunnelLauncher,
     private val latencyTester: LatencyTester,
     private val tunnelHealth: TunnelHealthCheck,
-    private val configs: TunnelConfigBuilder,
+    private val configs: TunnelConfigBuilder?,
     private val logs: LogRepository,
-    private val alerts: AlertNotifier,
+    private val alerts: AlertNotifier?,
     private val scope: CoroutineScope,
     /** Which member of a group carries the tunnel; see [GroupSelector]. */
     private val groups: GroupSelector = GroupSelector(tunnel, logs),
     private val geoZones: GeoZoneRepository? = null,
     private val geoMonitor: GeoLocationMonitor? = null,
+    /** Whether the OS is currently in deep Doze (`PowerManager.isDeviceIdleMode`). */
+    private val isDeviceIdle: () -> Boolean = { false },
+    private val elapsedRealtimeMillis: () -> Long = SystemClock::elapsedRealtime,
 ) {
 
     private var watching: Job? = null
@@ -207,14 +210,14 @@ class FailoverWatchdog(
      * [NetworkEnvironment.TRANSPORT_RETRY_WINDOW_MILLIS] for how long it stays open.
      */
     private suspend fun retryUntilApplied(transport: NetworkTransport) {
-        val startedAt = SystemClock.elapsedRealtime()
+        val startedAt = elapsedRealtimeMillis()
         var attempt = 0
         while (true) {
             if (tunnel.state.value !is VpnState.Connected) return
             if (applyTransport(transport)) return
             attempt++
             val next = NetworkEnvironment.transportRetryMillis(attempt)
-            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            val elapsed = elapsedRealtimeMillis() - startedAt
             if (elapsed + next > NetworkEnvironment.TRANSPORT_RETRY_WINDOW_MILLIS) {
                 logs.warn(R.string.log_mobile_none_answered, attempt)
                 return
@@ -241,7 +244,7 @@ class FailoverWatchdog(
                 NetworkEnvironment.wantsMobileServer(transport, current.mobileNodeIds, carrying.id) -> {
                 val pool = FailoverGroup.preferSwitchable(
                     profiles.nodes.filter { it.id in current.mobileNodeIds },
-                    configs.switchable.value,
+                    configs?.switchable?.value.orEmpty(),
                 )
                 if (pool.isEmpty()) {
                     // The named servers have gone from the subscription. Nothing to wait for, and
@@ -312,7 +315,7 @@ class FailoverWatchdog(
                     transport == NetworkTransport.Cellular
                 val pool = FailoverGroup.preferSwitchable(
                     ordinaryPoolFor(savedOrdinary ?: carrying, current.mobileNodeIds, whole),
-                    configs.switchable.value,
+                    configs?.switchable?.value.orEmpty(),
                 )
                 if (pool.isEmpty()) return true
                 val chosen = measureAndPick(pool) ?: return false
@@ -343,7 +346,7 @@ class FailoverWatchdog(
      * to go home to the Wi-Fi server the phone had just left.
      */
     private fun noteSwitch(node: ProxyNode) {
-        lastSwitchAtMillis = SystemClock.elapsedRealtime()
+        lastSwitchAtMillis = elapsedRealtimeMillis()
         // Recorded as this watchdog's own doing. Without it the probe loop compares the server now
         // carrying traffic against the last server a *failover* chose, finds them different, and
         // reads the mismatch as the user having tapped something — then forgets the way home. A
@@ -448,7 +451,7 @@ class FailoverWatchdog(
             profiles.nodes.filter {
                 it.id in mobileIds && it.id != dead.id && it.settings != ProxySettings.Direct
             },
-            configs.switchable.value,
+            configs?.switchable?.value.orEmpty(),
         ).let { sortWithPreferredIds(it, preferredIds) }
         if (pool.isEmpty()) return null
 
@@ -521,8 +524,8 @@ class FailoverWatchdog(
                         // needed it. A resolver that was down twenty minutes ago is the likeliest
                         // thing in the world to be up again, and one that stayed swapped until
                         // somebody noticed would be a setting the user never chose.
-                        configs.useDnsFallback(false)
-                        configs.forgetDocument()
+                        configs?.useDnsFallback(false)
+                        configs?.forgetDocument()
                     }
                 }
             }
@@ -581,7 +584,7 @@ class FailoverWatchdog(
                             if (carrying.id in mobileIds) return@collectLatest
                             monitor.requestHighAccuracyBurst(force = false)
                             val freshWarm = warmedClusterId == trigger.clusterId &&
-                                (SystemClock.elapsedRealtime() - warmedZoneAtMillis) < WARMED_TTL_MILLIS
+                                (elapsedRealtimeMillis() - warmedZoneAtMillis) < WARMED_TTL_MILLIS
                             if (freshWarm && warmedZoneNode != null) return@collectLatest
 
                             logs.trace(
@@ -598,7 +601,7 @@ class FailoverWatchdog(
                             }
                             warmedZoneNode = chosen
                             warmedClusterId = trigger.clusterId
-                            warmedZoneAtMillis = SystemClock.elapsedRealtime()
+                            warmedZoneAtMillis = elapsedRealtimeMillis()
                             val distance = (monitor.proximity.value as? ZoneProximity.Approaching)
                                 ?.distanceMeters ?: APPROACH_FALLBACK_DISTANCE_M
                             logs.trace(
@@ -626,7 +629,7 @@ class FailoverWatchdog(
 
                             val cached = warmedZoneNode?.takeIf { warm ->
                                 warm.node.id in mobileIds &&
-                                    (SystemClock.elapsedRealtime() - warmedZoneAtMillis) < WARMED_USE_TTL_MILLIS &&
+                                    (elapsedRealtimeMillis() - warmedZoneAtMillis) < WARMED_USE_TTL_MILLIS &&
                                     profiles.nodes.any { it.id == warm.node.id }
                             }
                             val chosen = cached ?: measureAndPickMobileForZone(
@@ -665,7 +668,7 @@ class FailoverWatchdog(
                             val canReturnOnCellular = currentSettings.preferOrdinaryOnCellular
                             if (!canReturnOnCellular) return@collectLatest
 
-                            val now = SystemClock.elapsedRealtime()
+                            val now = elapsedRealtimeMillis()
                             if (outsideZoneSinceMillis == 0L) outsideZoneSinceMillis = now
                             val remaining = OUTSIDE_RETURN_DELAY_MS - (now - outsideZoneSinceMillis)
                             if (remaining > 0L) {
@@ -682,11 +685,11 @@ class FailoverWatchdog(
                             }
                             if (monitor.proximity.value !is ZoneProximity.Outside) return@collectLatest
 
-                            val sinceLastAttempt = SystemClock.elapsedRealtime() - lastAutoReturnAttemptAtMillis
+                            val sinceLastAttempt = elapsedRealtimeMillis() - lastAutoReturnAttemptAtMillis
                             if (lastAutoReturnAttemptAtMillis != 0L && sinceLastAttempt < AUTO_RETURN_RETRY_COOLDOWN_MS) {
                                 return@collectLatest
                             }
-                            lastAutoReturnAttemptAtMillis = SystemClock.elapsedRealtime()
+                            lastAutoReturnAttemptAtMillis = elapsedRealtimeMillis()
 
                             val activeCarrying = profiles.selectedNode() ?: return@collectLatest
                             if (activeCarrying.id !in settings.value.mobileNodeIds) return@collectLatest
@@ -703,7 +706,7 @@ class FailoverWatchdog(
                                     if (remembered != null) add(remembered)
                                     addAll(ordinaryPoolFor(savedOrdinary ?: activeCarrying, currentSettings.mobileNodeIds, whole = true))
                                 }.distinctBy { it.id },
-                                configs.switchable.value,
+                                configs?.switchable?.value.orEmpty(),
                             )
                             if (pool.isEmpty()) return@collectLatest
 
@@ -735,7 +738,7 @@ class FailoverWatchdog(
         }
         if (rawPool.isEmpty()) return null
         val pool = sortWithPreferredIds(
-            FailoverGroup.preferSwitchable(rawPool, configs.switchable.value),
+            FailoverGroup.preferSwitchable(rawPool, configs?.switchable?.value.orEmpty()),
             preferredIds,
         )
         val coreResults = coreMeasured(pool)
@@ -839,6 +842,7 @@ class FailoverWatchdog(
             var dnsReported = false
             // Only so the hold is announced once per outage rather than every probe.
             var offline = false
+            var dozing = false
             // The grace above is the wait before the first probe. Waiting again at the top of the
             // first pass made it the grace *plus* a full interval — thirty-five seconds before the
             // tunnel was asked anything, where the comment on the grace promises fifteen. It cost
@@ -883,7 +887,7 @@ class FailoverWatchdog(
                         // for the measurements. Nothing was reset and nothing needs to settle; the
                         // point is only to have looked before the user does.
                         Nudge.Awake -> {
-                            val since = SystemClock.elapsedRealtime() - lastProbeAtMillis
+                            val since = elapsedRealtimeMillis() - lastProbeAtMillis
                             if (since < FailoverPolicy.SUSPECT_PROBE_INTERVAL_MILLIS) continue
                             logs.trace(TAG, "phone is awake after ${since / 1000}s, probing early")
                         }
@@ -891,6 +895,22 @@ class FailoverWatchdog(
                         null -> Unit
                     }
                 }
+                // Deep Doze suspends network access; probing inside it measures Doze rather than
+                // the server and can trigger blind failover storms while the phone sleeps. Leaving
+                // idle emits a wakeup nudge, so the tunnel is checked promptly once the phone wakes.
+                if (isDeviceIdle()) {
+                    failures = 0
+                    if (!dozing) {
+                        dozing = true
+                        logs.trace(TAG, "device is in idle mode (Doze), holding failover probes")
+                    }
+                    continue
+                }
+                if (dozing) {
+                    dozing = false
+                    logs.trace(TAG, "device left idle mode, resuming failover probes")
+                }
+
                 // Looked at on the provider's schedule whatever the failover switch says: choosing
                 // among a group's members is how that one server works, not a move to another one.
                 profiles.selectedNode()
@@ -952,7 +972,7 @@ class FailoverWatchdog(
                 // ordinary shape of DPI interference. Only the through-tunnel check sees that.
                 // Candidates and the home node keep the direct probe below: there is no tunnel to
                 // them to ask through.
-                lastProbeAtMillis = SystemClock.elapsedRealtime()
+                lastProbeAtMillis = elapsedRealtimeMillis()
                 val throughTunnel = tunnelHealth.passes()
                 val alive = throughTunnel
                     ?: !latencyTester.measure(current, settings.value.pingMode).failed
@@ -988,6 +1008,9 @@ class FailoverWatchdog(
                     )
                 } else if (alive) {
                     vetoes = 0
+                    if (throughTunnel == true) {
+                        blindEscapes = 0
+                    }
                 }
 
                 failures = if (alive || vetoed) 0 else failures + 1
@@ -1070,7 +1093,7 @@ class FailoverWatchdog(
                 // provider's resolver counts as chosen; see DnsInForce.policed for why.
                 //
                 // No document in force means no probe inbound either, so there is nothing to ask.
-                val dns = configs.dns.value
+                val dns = configs?.dns?.value
                 val policed = dns?.policed == true
                 val resolving =
                     if (alive && policed) tunnelHealth.resolves() else null
@@ -1108,7 +1131,7 @@ class FailoverWatchdog(
                     null -> Unit
                 }
 
-                val sinceSwitch = SystemClock.elapsedRealtime() - lastSwitchAtMillis
+                val sinceSwitch = elapsedRealtimeMillis() - lastSwitchAtMillis
                 val decision = FailoverPolicy.decide(
                     consecutiveFailures = failures,
                     consecutiveHomeRecoveries = recoveries,
@@ -1158,7 +1181,7 @@ class FailoverWatchdog(
                             // force. The line reads "the fallback resolver (…)"; the one before
                             // it was already reported when it was replaced.
                             logs.warn(R.string.log_dns_fallback_also_dead, resolver)
-                            alerts.dnsFallbackDead(resolver)
+                            alerts?.dnsFallbackDead(resolver)
                         }
 
                         settings.value.dnsFallback -> {
@@ -1167,8 +1190,8 @@ class FailoverWatchdog(
                             // core queries — see XrayConfigFactory.Document.resolver.
                             val replacement = XrayConfigFactory.fallbackResolver(resolver)
                             logs.warn(R.string.log_dns_switching, resolver, replacement)
-                            alerts.dnsReplaced(resolver, replacement)
-                            configs.useDnsFallback(true)
+                            alerts?.dnsReplaced(resolver, replacement)
+                            configs?.useDnsFallback(true)
                             // The resolver is baked into the document the core reads at startup,
                             // so changing it means handing the core a new one. Same server, same
                             // everything else — the reconnection is the delivery mechanism.
@@ -1181,7 +1204,7 @@ class FailoverWatchdog(
                         !dnsReported -> {
                             dnsReported = true
                             logs.warn(R.string.log_dns_dead, resolver)
-                            alerts.dnsDead(resolver)
+                            alerts?.dnsDead(resolver)
                         }
                     }
                 }
@@ -1205,7 +1228,7 @@ class FailoverWatchdog(
                         failbacks[home.id] = (failbacks[home.id] ?: 0) + 1
                         forgetHome()
                         logs.info(R.string.log_failover_home_back, home.name)
-                        lastSwitchAtMillis = SystemClock.elapsedRealtime()
+                        lastSwitchAtMillis = elapsedRealtimeMillis()
                         // Re-armed for the same reason as in swapAwayFrom: this is the other place
                         // the tunnel moves without anybody choosing, and home is whatever server
                         // the user was on before the outage — which on cellular need not be one
@@ -1307,11 +1330,15 @@ class FailoverWatchdog(
      * [FailoverPolicy].
      */
     private fun giveUpFor(cooldownMillis: Long) {
-        lastSwitchAtMillis = SystemClock.elapsedRealtime()
+        lastSwitchAtMillis = elapsedRealtimeMillis()
         logs.trace(TAG, "nowhere to move; holding for ${cooldownMillis / 1000}s before trying again")
     }
 
     private suspend fun swapAwayFrom(dead: ProxyNode) {
+        if (isDeviceIdle()) {
+            logs.trace(TAG, "device entered idle mode, skipping failover swap from ${dead.name}")
+            return
+        }
         val mobileIds = settings.value.mobileNodeIds
         val currentTransport = tunnel.transport.value
         val wantGeoRecord = currentTransport == NetworkTransport.Cellular &&
@@ -1419,7 +1446,7 @@ class FailoverWatchdog(
             // preference is applied to the survivors instead, further down — a reconnect to a server
             // that answers beats a pointer swap to nothing.
             val candidates =
-                if (ordinaryFirst) drawn else FailoverGroup.preferSwitchable(drawn, configs.switchable.value)
+                if (ordinaryFirst) drawn else FailoverGroup.preferSwitchable(drawn, configs?.switchable?.value.orEmpty())
             if (candidates.isEmpty()) {
                 awaitDropSample()
                 // Sitting on a dead server beats moving the user's exit country without being asked.
@@ -1431,7 +1458,7 @@ class FailoverWatchdog(
                 } else {
                     logs.warn(R.string.log_failover_nothing_to_swap, dead.name)
                 }
-                alerts.serverStranded(dead.name)
+                alerts?.serverStranded(dead.name)
                 return
             }
 
@@ -1489,7 +1516,7 @@ class FailoverWatchdog(
                     )
                 }
                 logs.warn(R.string.log_failover_core_blind, dead.name, blindEscapes)
-                alerts.serverStranded(dead.name)
+                alerts?.serverStranded(dead.name)
                 giveUpFor(FailoverPolicy.ESCAPE_COOLDOWN_MILLIS)
                 return
             }
@@ -1517,7 +1544,7 @@ class FailoverWatchdog(
                     if (ordinaryFirst) {
                         FailoverGroup.preferSwitchable(
                             candidates.filter { fresh[it.id]?.failed == false },
-                            configs.switchable.value,
+                            configs?.switchable?.value.orEmpty(),
                         ).ifEmpty { candidates }
                     } else {
                         candidates
@@ -1539,6 +1566,12 @@ class FailoverWatchdog(
             }
 
             if (chosen == null) {
+                // Even when no candidate answered, a round where the core confirmed nobody is still
+                // a blind round: incrementing here lets FailoverPolicy.shouldHoldOnBlindRun halt
+                // futile direct-probe storms during a full blackout instead of looping forever.
+                if (!coreConfirmed) {
+                    blindEscapes++
+                }
                 val geoSample = awaitDropSample()
                 if (geoSample != null) {
                     geoZones?.recordBlackout(
@@ -1547,7 +1580,7 @@ class FailoverWatchdog(
                     )
                 }
                 logs.warn(R.string.log_failover_all_dead, dead.name)
-                alerts.serverStranded(dead.name)
+                alerts?.serverStranded(dead.name)
                 giveUpFor(FailoverPolicy.ESCAPE_COOLDOWN_MILLIS)
                 return
             }
@@ -1573,7 +1606,7 @@ class FailoverWatchdog(
             blindEscapes = if (coreConfirmed) 0 else blindEscapes + 1
 
             logs.info(R.string.log_failover_switching, chosen.name, fresh[chosen.id]?.millis.toString())
-            alerts.serverLeft(dead.name, chosen.name)
+            alerts?.serverLeft(dead.name, chosen.name)
             // Recorded before the switch, because moving the tunnel takes this coroutine down with it.
             // Only the first departure counts: hop twice and home is still the server the user chose,
             // not the replacement this watchdog installed on the way.

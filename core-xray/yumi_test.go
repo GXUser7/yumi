@@ -1136,3 +1136,68 @@ func TestYumiSystemDialer_TcpDialSucceedsWithAndWithoutProtector(t *testing.T) {
 	}
 	_ = conn2.Close()
 }
+
+func TestStopAndFailedStart_UnbindCoreInstances(t *testing.T) {
+	_ = Stop()
+
+	for i := 0; i < 5; i++ {
+		ep := channel.New(16, 1400, "")
+		if err := startCore(testConfigJSON("", "", false), 0, "proxy-a", testProtector{}, &testGuard{allow: true}, ep); err != nil {
+			ep.Close()
+			t.Fatalf("cycle %d startCore failed: %v", i, err)
+		}
+		if got := trackedCoreInstanceCount(); got != 1 {
+			_ = Stop()
+			ep.Close()
+			t.Fatalf("cycle %d expected 1 tracked instance while running, got %d", i, got)
+		}
+		if err := Stop(); err != nil {
+			ep.Close()
+			t.Fatalf("cycle %d Stop failed: %v", i, err)
+		}
+		ep.Close()
+		if got := trackedCoreInstanceCount(); got != 0 {
+			t.Fatalf("cycle %d expected 0 tracked instances after Stop, got %d", i, got)
+		}
+	}
+
+	// Failed startCore after core.New + bindCoreInstance must also evict the instance on rollback.
+	epFail := channel.New(16, 1400, "")
+	defer epFail.Close()
+	if err := startCore(testConfigJSON("", "", false), 0, "proxy-nonexistent", testProtector{}, &testGuard{allow: true}, epFail); err == nil {
+		_ = Stop()
+		t.Fatal("expected startCore with unknown pinnedTag to fail")
+	}
+	if got := trackedCoreInstanceCount(); got != 0 {
+		t.Fatalf("expected 0 tracked instances after failed startCore rollback, got %d", got)
+	}
+}
+
+func TestConfigureMemoryLimit(t *testing.T) {
+	var applied int64
+	apply := func(limit int64) int64 {
+		applied = limit
+		return limit
+	}
+
+	if configureMemoryLimit("linux", "", apply) {
+		t.Fatal("expected linux host not to apply Android memory limit")
+	}
+	if applied != 0 {
+		t.Fatalf("expected apply not called on linux, got %d", applied)
+	}
+
+	if configureMemoryLimit("android", "256MiB", apply) {
+		t.Fatal("expected explicit GOMEMLIMIT env to override default Android limit")
+	}
+	if applied != 0 {
+		t.Fatalf("expected apply not called when GOMEMLIMIT is set, got %d", applied)
+	}
+
+	if !configureMemoryLimit("android", "", apply) {
+		t.Fatal("expected android with empty GOMEMLIMIT to apply soft memory limit")
+	}
+	if applied != androidSoftMemoryLimit {
+		t.Fatalf("expected limit %d, got %d", androidSoftMemoryLimit, applied)
+	}
+}

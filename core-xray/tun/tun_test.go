@@ -1670,3 +1670,83 @@ func TestStackCloseDoesNotLeakQDiscGoroutines(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 }
+
+type trackingLinkEndpoint struct {
+	stack.LinkEndpoint
+	detachCalls atomic.Int32
+	waitCalls   atomic.Int32
+	closeCalls  atomic.Int32
+}
+
+func (e *trackingLinkEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
+	if dispatcher == nil {
+		e.detachCalls.Add(1)
+	}
+	e.LinkEndpoint.Attach(dispatcher)
+}
+
+func (e *trackingLinkEndpoint) Wait() {
+	e.waitCalls.Add(1)
+	e.LinkEndpoint.Wait()
+}
+
+func (e *trackingLinkEndpoint) Close() {
+	e.closeCalls.Add(1)
+	e.LinkEndpoint.Close()
+}
+
+func TestStackGVisor_CloseDetachesWaitsAndClosesEndpoint(t *testing.T) {
+	// 1. Started stack: Close() must detach, Wait(), and Close() the endpoint cleanly.
+	raw1 := channel.New(16, 1500, "")
+	ep1 := &trackingLinkEndpoint{LinkEndpoint: raw1}
+	s1, err := NewStack(context.Background(), StackOptions{
+		Endpoint:    ep1,
+		IdleTimeout: 5 * time.Second,
+	}, func(conn net.Conn, _ v2net.Destination) {
+		_ = conn.Close()
+	})
+	if err != nil {
+		t.Fatalf("NewStack failed: %v", err)
+	}
+	if err := s1.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if ep1.detachCalls.Load() == 0 {
+		t.Fatal("expected Attach(nil) to be called during stack Close")
+	}
+	if ep1.waitCalls.Load() == 0 {
+		t.Fatal("expected endpoint.Wait() to be called during stack Close")
+	}
+	if ep1.closeCalls.Load() == 0 {
+		t.Fatal("expected endpoint.Close() to be called during stack Close")
+	}
+
+	// 2. Unstarted stack (e.g., error before Start completes): Close() must still release endpoint.
+	raw2 := channel.New(16, 1500, "")
+	ep2 := &trackingLinkEndpoint{LinkEndpoint: raw2}
+	s2, err := NewStack(context.Background(), StackOptions{
+		Endpoint:    ep2,
+		IdleTimeout: 5 * time.Second,
+	}, func(conn net.Conn, _ v2net.Destination) {
+		_ = conn.Close()
+	})
+	if err != nil {
+		t.Fatalf("NewStack(2) failed: %v", err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatalf("Close(unstarted) failed: %v", err)
+	}
+	if ep2.closeCalls.Load() != 1 {
+		t.Fatalf("expected Close() once on unstarted stack endpoint, got %d", ep2.closeCalls.Load())
+	}
+	// Repeat Close must be idempotent and not double-close endpoint.
+	if err := s2.Close(); err != nil {
+		t.Fatalf("second Close(unstarted) failed: %v", err)
+	}
+	if ep2.closeCalls.Load() != 1 {
+		t.Fatalf("expected idempotent Close() to keep closeCalls=1, got %d", ep2.closeCalls.Load())
+	}
+}
