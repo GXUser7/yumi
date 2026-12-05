@@ -1,15 +1,29 @@
 package com.mydrop.vpn.remote
 
 import com.mydrop.vpn.core.model.AppLanguage
+import com.mydrop.vpn.core.model.AppSettings
+import com.mydrop.vpn.core.model.CustomRules
 import com.mydrop.vpn.core.model.FragmentMode
 import com.mydrop.vpn.core.model.FragmentScope
+import com.mydrop.vpn.core.model.LatencyResult
 import com.mydrop.vpn.core.model.Palette
+import com.mydrop.vpn.core.model.PingMode
+import com.mydrop.vpn.core.model.ProbeTargets
 import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.RoutingMode
+import com.mydrop.vpn.core.model.SettingsMode
+import com.mydrop.vpn.core.model.SplitTunnelMode
 import com.mydrop.vpn.core.model.SubscriptionUserInfo
 import com.mydrop.vpn.core.model.ThemeMode
 import com.mydrop.vpn.core.model.TlsFingerprintOverride
 import com.mydrop.vpn.core.model.Visualizer
+import com.mydrop.vpn.data.RemoteConsoleState
+import com.mydrop.vpn.data.RemoteLinkState
+import com.mydrop.vpn.data.applyRemoteSettingsPatch
+import com.mydrop.vpn.data.mergeRemoteSnapshot
+import com.mydrop.vpn.data.sanitizeCustomRules
+import com.mydrop.vpn.data.toRemoteSettings
+import com.mydrop.vpn.vpn.SplitTunnelUidPolicy
 import javax.crypto.AEADBadTagException
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
@@ -318,5 +332,299 @@ class RemoteProtocolTest {
         assertEquals("10-20", legacy.fragmentLength)
         assertEquals("10-20", legacy.fragmentInterval)
         assertEquals("", legacy.fragmentMaxChunks)
+    }
+
+    @Test
+    fun `tv parity remote settings, patch, and apps round-trip with legacy backward compat`() {
+        val rules = CustomRules(
+            proxy = listOf("domain:youtube.com", "geosite:openai"),
+            direct = listOf("domain:gosuslugi.ru", "192.168.10.0/24"),
+            block = listOf("geosite:category-ads-all"),
+        )
+        val settings = RemoteSettings(
+            amoled = true,
+            settingsMode = SettingsMode.Advanced,
+            subscriptionUpdateOnStart = false,
+            autoFailover = true,
+            returnHome = false,
+            failoverNodeIds = setOf("n1", "n2"),
+            splitTunnelMode = SplitTunnelMode.AllowList,
+            splitTunnelPackages = setOf("com.google.android.youtube.tv", "com.netflix.ninja"),
+            customRules = rules,
+            resolveServerAddress = false,
+            resolveDohUrl = "https://dns.google/dns-query",
+            pingMode = PingMode.Median,
+            probeUrl = "https://cp.cloudflare.com/generate_204",
+            probeTimeoutMillis = 8_000,
+        )
+        val decodedSettings = RemoteCrypto.json.decodeFromString(
+            RemoteSettings.serializer(),
+            RemoteCrypto.json.encodeToString(settings),
+        )
+        assertEquals(settings, decodedSettings)
+
+        val patch = RemoteSettingsPatch(
+            amoled = true,
+            settingsMode = SettingsMode.Advanced,
+            subscriptionUpdateOnStart = false,
+            autoFailover = true,
+            returnHome = false,
+            failoverNodeIds = setOf("n1", "n2"),
+            splitTunnelMode = SplitTunnelMode.BlockList,
+            splitTunnelPackages = setOf("com.plexapp.android"),
+            customRules = rules,
+            resolveServerAddress = false,
+            resolveDohUrl = "https://dns.google/dns-query",
+            pingMode = PingMode.Tls,
+            probeUrl = "https://connectivitycheck.gstatic.com/generate_204",
+            probeTimeoutMillis = 12_000,
+        )
+        val decodedPatch = RemoteCrypto.json.decodeFromString(
+            RemoteSettingsPatch.serializer(),
+            RemoteCrypto.json.encodeToString(patch),
+        )
+        assertEquals(patch, decodedPatch)
+
+        val apps = listOf(
+            RemoteApp(packageName = "com.google.android.youtube.tv", label = "YouTube", system = false),
+            RemoteApp(packageName = "com.android.vending", label = "Google Play Store", system = true),
+        )
+        val snapshot = RemoteSnapshot(
+            hostName = "Yumi TV · Living room",
+            state = RemoteTunnelState.On,
+            appsRevision = 77,
+            apps = apps,
+            settings = settings,
+        )
+        val decodedSnapshot = RemoteCrypto.json.decodeFromString<RemoteSnapshot>(
+            RemoteCrypto.json.encodeToString(snapshot),
+        )
+        assertEquals(snapshot, decodedSnapshot)
+
+        val trimmedSnapshot = RemoteCrypto.json.decodeFromString<RemoteSnapshot>(
+            RemoteCrypto.json.encodeToString(RemoteSnapshot(appsRevision = 77, apps = null)),
+        )
+        assertEquals(77, trimmedSnapshot.appsRevision)
+        assertNull(trimmedSnapshot.apps)
+
+        val legacySnapshot = RemoteCrypto.json.decodeFromString<RemoteSnapshot>(
+            """{"hostName":"Old TV","state":"Off"}""",
+        )
+        assertEquals(0, legacySnapshot.appsRevision)
+        assertNull(legacySnapshot.apps)
+
+        val legacySettings = RemoteCrypto.json.decodeFromString(
+            RemoteSettings.serializer(),
+            """{"routingMode":"Rules","mtu":1500}""",
+        )
+        assertFalse(legacySettings.amoled)
+        assertEquals(SettingsMode.Simple, legacySettings.settingsMode)
+        assertTrue(legacySettings.subscriptionUpdateOnStart)
+        assertFalse(legacySettings.autoFailover)
+        assertTrue(legacySettings.returnHome)
+        assertEquals(emptySet<String>(), legacySettings.failoverNodeIds)
+        assertEquals(SplitTunnelMode.Off, legacySettings.splitTunnelMode)
+        assertEquals(emptySet<String>(), legacySettings.splitTunnelPackages)
+        assertEquals(CustomRules(), legacySettings.customRules)
+        assertTrue(legacySettings.resolveServerAddress)
+        assertEquals("https://1.1.1.1/dns-query", legacySettings.resolveDohUrl)
+        assertEquals(PingMode.UrlTest, legacySettings.pingMode)
+        assertEquals(ProbeTargets.DEFAULT_URL, legacySettings.probeUrl)
+        assertEquals(LatencyResult.TIMEOUT_MILLIS, legacySettings.probeTimeoutMillis)
+    }
+
+    @Test
+    fun `applyRemoteSettingsPatch enforces MTU 1280-9000, probe, DoH, customRules, failover, and splitTunnel validation`() {
+        val base = AppSettings(mtu = 1500)
+
+        // MTU below 1280 (including old lower bound 576) and above 9000 are rejected; 1280 & 9000 accepted.
+        assertEquals(1500, applyRemoteSettingsPatch(base, RemoteSettingsPatch(mtu = 576)).mtu)
+        assertEquals(1500, applyRemoteSettingsPatch(base, RemoteSettingsPatch(mtu = 1279)).mtu)
+        assertEquals(1500, applyRemoteSettingsPatch(base, RemoteSettingsPatch(mtu = 9001)).mtu)
+        assertEquals(1280, applyRemoteSettingsPatch(base, RemoteSettingsPatch(mtu = 1280)).mtu)
+        assertEquals(9000, applyRemoteSettingsPatch(base, RemoteSettingsPatch(mtu = 9000)).mtu)
+
+        // Probe timeout must be in 1000..30_000.
+        assertEquals(base.probeTimeoutMillis, applyRemoteSettingsPatch(base, RemoteSettingsPatch(probeTimeoutMillis = 999)).probeTimeoutMillis)
+        assertEquals(base.probeTimeoutMillis, applyRemoteSettingsPatch(base, RemoteSettingsPatch(probeTimeoutMillis = 500)).probeTimeoutMillis)
+        assertEquals(base.probeTimeoutMillis, applyRemoteSettingsPatch(base, RemoteSettingsPatch(probeTimeoutMillis = 30_001)).probeTimeoutMillis)
+        assertEquals(1_000, applyRemoteSettingsPatch(base, RemoteSettingsPatch(probeTimeoutMillis = 1_000)).probeTimeoutMillis)
+        assertEquals(30_000, applyRemoteSettingsPatch(base, RemoteSettingsPatch(probeTimeoutMillis = 30_000)).probeTimeoutMillis)
+
+        // Probe URL & DoH URL validation.
+        assertEquals(base.probeUrl, applyRemoteSettingsPatch(base, RemoteSettingsPatch(probeUrl = "   ")).probeUrl)
+        assertEquals(base.probeUrl, applyRemoteSettingsPatch(base, RemoteSettingsPatch(probeUrl = "ftp://example.com/204")).probeUrl)
+        assertEquals(
+            "https://example.com/generate_204",
+            applyRemoteSettingsPatch(base, RemoteSettingsPatch(probeUrl = "  https://example.com/generate_204  ")).probeUrl,
+        )
+        assertEquals(base.resolveDohUrl, applyRemoteSettingsPatch(base, RemoteSettingsPatch(resolveDohUrl = "http://1.1.1.1/dns-query")).resolveDohUrl)
+        assertEquals(base.resolveDohUrl, applyRemoteSettingsPatch(base, RemoteSettingsPatch(resolveDohUrl = "https://127.0.0.1/dns-query")).resolveDohUrl)
+        assertEquals(base.resolveDohUrl, applyRemoteSettingsPatch(base, RemoteSettingsPatch(resolveDohUrl = "https://localhost/dns-query")).resolveDohUrl)
+        assertEquals(
+            "https://dns.google/dns-query",
+            applyRemoteSettingsPatch(base, RemoteSettingsPatch(resolveDohUrl = "  https://dns.google/dns-query  ")).resolveDohUrl,
+        )
+
+        // Full patch application with sanitization of failoverNodeIds, splitTunnelPackages, and customRules.
+        val updated = applyRemoteSettingsPatch(
+            current = base,
+            patch = RemoteSettingsPatch(
+                amoled = true,
+                settingsMode = SettingsMode.Advanced,
+                subscriptionUpdateOnStart = false,
+                autoFailover = true,
+                returnHome = false,
+                failoverNodeIds = setOf("n1", "  n2  ", "ghost", ""),
+                splitTunnelMode = SplitTunnelMode.AllowList,
+                splitTunnelPackages = setOf(
+                    "com.netflix.ninja",
+                    "com.mydrop.vpn.tv",
+                    SplitTunnelUidPolicy.ALWAYS_OUTSIDE_PACKAGES.first(),
+                    "bad package",
+                    "",
+                ),
+                customRules = CustomRules(
+                    proxy = listOf("https://YouTube.com/watch?v=1", "domain:youtube.com", "invalid rule with space"),
+                    direct = listOf("youtube.com", "10.0.0.0/8", "geosite:ru"),
+                    block = listOf("geosite:category-ads-all", "  "),
+                ),
+                resolveServerAddress = false,
+                pingMode = PingMode.Tcp,
+            ),
+            knownNodeIds = setOf("n1", "n2", "n3"),
+            ownPackageName = "com.mydrop.vpn.tv",
+        )
+        assertTrue(updated.amoled)
+        assertEquals(SettingsMode.Advanced, updated.settingsMode)
+        assertFalse(updated.subscriptionUpdateOnStart)
+        assertTrue(updated.autoFailover)
+        assertFalse(updated.returnHome)
+        assertEquals(setOf("n1", "n2"), updated.failoverNodeIds)
+        assertEquals(SplitTunnelMode.AllowList, updated.splitTunnelMode)
+        assertEquals(setOf("com.netflix.ninja"), updated.splitTunnelPackages)
+        assertEquals(
+            CustomRules(
+                proxy = listOf("domain:youtube.com"),
+                direct = listOf("10.0.0.0/8", "geosite:ru"),
+                block = listOf("geosite:category-ads-all"),
+            ),
+            updated.customRules,
+        )
+        assertFalse(updated.resolveServerAddress)
+        assertEquals(PingMode.Tcp, updated.pingMode)
+
+        // Empty customRules clears existing rules cleanly.
+        assertEquals(
+            CustomRules(),
+            applyRemoteSettingsPatch(updated, RemoteSettingsPatch(customRules = CustomRules())).customRules,
+        )
+        assertEquals(
+            CustomRules(proxy = listOf("domain:example.org"), direct = listOf("1.2.3.4")),
+            sanitizeCustomRules(CustomRules(proxy = listOf("example.org"), direct = listOf("1.2.3.4", "example.org"))),
+        )
+    }
+
+    @Test
+    fun `AppSettings toRemoteSettings maps all TV remote fields`() {
+        val settings = AppSettings(
+            visualizer = Visualizer.Planet,
+            themeMode = ThemeMode.Dark,
+            language = AppLanguage.Russian,
+            palette = Palette.Mint,
+            amoled = true,
+            settingsMode = SettingsMode.Advanced,
+            autoConnectOnBoot = true,
+            autoSelectFastest = true,
+            subscriptionAutoUpdate = false,
+            subscriptionUpdateOnStart = false,
+            subscriptionUpdateMinutes = 120,
+            autoFailover = true,
+            returnHome = false,
+            failoverNodeIds = setOf("a", "b"),
+            routingMode = RoutingMode.Global,
+            providerRouting = false,
+            bypassLan = false,
+            blockAds = true,
+            blockQuic = false,
+            splitTunnelMode = SplitTunnelMode.BlockList,
+            splitTunnelPackages = setOf("com.netflix.ninja"),
+            customRules = CustomRules(proxy = listOf("domain:example.com")),
+            enableIpv6 = true,
+            hijackDns = false,
+            dnsFallback = false,
+            remoteDns = "https://dns.google/dns-query",
+            directDns = "1.1.1.1",
+            resolveServerAddress = false,
+            resolveDohUrl = "https://dns.quad9.net/dns-query",
+            mtu = 1420,
+            tlsFingerprint = TlsFingerprintOverride.Firefox,
+            fragmentMode = FragmentMode.TlsHello,
+            fragmentScope = FragmentScope.AllTcp,
+            fragmentLength = "10-20",
+            fragmentInterval = "5-10",
+            fragmentMaxChunks = "8",
+            pingMode = PingMode.Median,
+            probeUrl = "https://cp.cloudflare.com/generate_204",
+            probeTimeoutMillis = 7_500,
+        )
+        val remote = settings.toRemoteSettings()
+        assertEquals(settings.amoled, remote.amoled)
+        assertEquals(settings.settingsMode, remote.settingsMode)
+        assertEquals(settings.subscriptionUpdateOnStart, remote.subscriptionUpdateOnStart)
+        assertEquals(settings.autoFailover, remote.autoFailover)
+        assertEquals(settings.returnHome, remote.returnHome)
+        assertEquals(settings.failoverNodeIds, remote.failoverNodeIds)
+        assertEquals(settings.splitTunnelMode, remote.splitTunnelMode)
+        assertEquals(settings.splitTunnelPackages, remote.splitTunnelPackages)
+        assertEquals(settings.customRules, remote.customRules)
+        assertEquals(settings.resolveServerAddress, remote.resolveServerAddress)
+        assertEquals(settings.resolveDohUrl, remote.resolveDohUrl)
+        assertEquals(settings.pingMode, remote.pingMode)
+        assertEquals(settings.probeUrl, remote.probeUrl)
+        assertEquals(settings.probeTimeoutMillis, remote.probeTimeoutMillis)
+        assertEquals(settings.mtu, remote.mtu)
+    }
+
+    @Test
+    fun `RemoteConsole mergeRemoteSnapshot retains cached apps across partial snapshots`() {
+        val bond = RemoteBond(
+            hostId = "tv-1",
+            hostName = "Living Room TV",
+            hostPublicKey = "pub",
+            peerId = "peer-1",
+            secret = "sec",
+        )
+        val initialApps = listOf(
+            RemoteApp("com.netflix.ninja", "Netflix", system = false),
+            RemoteApp("com.android.vending", "Play Store", system = true),
+        )
+        val start = RemoteConsoleState(active = bond)
+
+        val afterFull = mergeRemoteSnapshot(
+            start,
+            "tv-1",
+            RemoteSnapshot(hostName = "Living Room TV", appsRevision = 10, apps = initialApps),
+        )
+        assertEquals(RemoteLinkState.Online, afterFull.link)
+        assertEquals(initialApps, afterFull.apps)
+        assertEquals(initialApps, afterFull.cachedApps["tv-1"])
+
+        val afterPartial = mergeRemoteSnapshot(
+            afterFull,
+            "tv-1",
+            RemoteSnapshot(hostName = "Living Room TV", appsRevision = 10, apps = null),
+        )
+        assertEquals(initialApps, afterPartial.apps)
+        assertEquals(initialApps, afterPartial.cachedApps["tv-1"])
+
+        val updatedApps = listOf(RemoteApp("com.plexapp.android", "Plex", system = false))
+        val afterUpdate = mergeRemoteSnapshot(
+            afterPartial,
+            "tv-1",
+            RemoteSnapshot(hostName = "Living Room TV", appsRevision = 11, apps = updatedApps),
+        )
+        assertEquals(updatedApps, afterUpdate.apps)
+        assertEquals(updatedApps, afterUpdate.cachedApps["tv-1"])
     }
 }

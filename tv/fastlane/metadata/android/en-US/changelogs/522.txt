@@ -1,0 +1,3 @@
+- Major Android TV upgrade: added split-tunneling with TV app picker, auto-failover with pool picker, server country/protocol filters, sorting and batched ping with progress/cancel, dedicated Speed Test tab, Simple/Advanced settings modes, subscription traffic/expiry info, and AMOLED theme.
+- Full Phone Remote sync: manage TV split-tunnel apps, custom routing rules, failover pool, DoH server resolve, and probe settings right from your phone.
+- Rebuilt Xray core (libyumi.aar) fixing closed instance memory leaks, adding a 128 MiB soft memory limit for low-RAM TV boxes, and fixing Doze churn, logger race, and TUN eventfd leaks.

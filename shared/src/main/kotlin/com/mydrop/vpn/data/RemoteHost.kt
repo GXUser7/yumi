@@ -1,12 +1,18 @@
 package com.mydrop.vpn.data
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import com.mydrop.vpn.core.model.AppSettings
+import com.mydrop.vpn.core.model.CustomRules
+import com.mydrop.vpn.core.model.ProbeTargets
 import com.mydrop.vpn.core.model.VpnState
 import com.mydrop.vpn.core.net.isNumericAddress
 import com.mydrop.vpn.remote.REMOTE_PAIRING_LIFETIME_MILLIS
 import com.mydrop.vpn.remote.REMOTE_VERSION
+import com.mydrop.vpn.remote.RemoteApp
 import com.mydrop.vpn.remote.RemoteBeacon
 import com.mydrop.vpn.remote.RemoteCommand
 import com.mydrop.vpn.remote.RemoteCrypto
@@ -15,12 +21,16 @@ import com.mydrop.vpn.remote.RemoteNode
 import com.mydrop.vpn.remote.RemotePeer
 import com.mydrop.vpn.remote.RemoteServer
 import com.mydrop.vpn.remote.RemoteSettings
+import com.mydrop.vpn.remote.RemoteSettingsPatch
 import com.mydrop.vpn.remote.RemoteSnapshot
 import com.mydrop.vpn.remote.RemoteSubscription
 import com.mydrop.vpn.remote.RemoteTunnelState
 import com.mydrop.vpn.remote.localAddress
+import com.mydrop.vpn.vpn.SplitTunnelUidPolicy
 import java.net.URI
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -30,7 +40,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -59,6 +71,7 @@ class RemoteHost(
     private val launcher: TunnelLauncher,
     private val latencyTester: LatencyTester,
     private val subscriptionRefresher: SubscriptionRefresher,
+    private val installedApps: InstalledApps? = null,
 ) {
     /**
      * Android will not raise a tunnel until the owner of the device has agreed to it in a system
@@ -71,7 +84,10 @@ class RemoteHost(
     private val _needsConsent = MutableStateFlow(false)
     private val _notice = MutableStateFlow("")
 
-    private val pingCoordinator = FilteredPingCoordinator(scope, profiles::recordLatency)
+    private val pingCoordinator = FilteredPingCoordinator.batched(
+        scope = scope,
+        recordLatencies = profiles::recordLatencies,
+    )
     private val singlePingingNodeIds = MutableStateFlow<Set<String>>(emptySet())
     private val pingingNodeIds: StateFlow<Set<String>> = combine(
         pingCoordinator.pingingNodeIds,
@@ -97,6 +113,21 @@ class RemoteHost(
      */
     private data class NodeList(val revision: Int, val nodes: List<RemoteNode>)
     private data class SubscriptionList(val revision: Int, val items: List<RemoteSubscription>)
+    private data class AppList(val revision: Int, val items: List<RemoteApp>)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val appList: StateFlow<AppList> = if (installedApps == null) {
+        MutableStateFlow(AppList(0, emptyList()))
+    } else {
+        installedApps.changes
+            .mapLatest {
+                val apps = loadRemoteApps(context)
+                val revision = apps.hashCode().let { if (it == 0 || it == -1) 1 else it }
+                AppList(revision, apps)
+            }
+            .flowOn(Dispatchers.IO)
+            .stateIn(scope, SharingStarted.Eagerly, AppList(0, emptyList()))
+    }
 
     private val nodeList: StateFlow<NodeList> = profiles.state.map { profile ->
         val groups = profile.subscriptions.associate { it.id to (it.remoteTitle ?: it.name) }
@@ -162,7 +193,8 @@ class RemoteHost(
         },
         settings.settings,
         pingingNodeIds,
-    ) { profileSlice, tunnelSlice, currentSettings, pingingIds ->
+        appList,
+    ) { profileSlice, tunnelSlice, currentSettings, pingingIds, apps ->
         val vpn = tunnelSlice.vpn
         RemoteSnapshot(
             hostName = store.identity().name,
@@ -187,6 +219,8 @@ class RemoteHost(
             pingingNodeIds = pingingIds,
             subscriptionsRevision = profileSlice.subscriptions.revision,
             subscriptions = profileSlice.subscriptions.items,
+            appsRevision = apps.revision,
+            apps = apps.items,
             settings = currentSettings.toRemoteSettings(),
         )
     }.stateIn(scope, SharingStarted.Eagerly, RemoteSnapshot())
@@ -316,51 +350,17 @@ class RemoteHost(
         }
     }
 
-    private fun applySettingsPatch(patch: com.mydrop.vpn.remote.RemoteSettingsPatch) {
+    private fun applySettingsPatch(patch: RemoteSettingsPatch) {
         val previousRouting = settings.value.routingMode
-        val cleanRemoteDns = patch.remoteDns?.trim()?.takeIf { it.isNotBlank() && it.length <= 256 }
-        val cleanDirectDns = patch.directDns?.trim()?.takeIf { it.isNotBlank() && it.length <= 256 }
-        val validMtu = patch.mtu?.takeIf { it in 576..9000 }
-        val validInterval = patch.subscriptionUpdateMinutes?.takeIf { it in 15..10080 }
-        val validFragmentLength = patch.fragmentLength
-            ?.let { AppSettings.normalizeRange(it, AppSettings.MIN_FRAGMENT_LENGTH, AppSettings.MAX_FRAGMENT_LENGTH) }
-        val validFragmentInterval = patch.fragmentInterval
-            ?.let { AppSettings.normalizeRange(it, AppSettings.MIN_FRAGMENT_INTERVAL, AppSettings.MAX_FRAGMENT_INTERVAL) }
-        val validFragmentMaxChunks = patch.fragmentMaxChunks?.let { raw ->
-            if (raw.isBlank()) "" else AppSettings.normalizeRange(
-                raw,
-                AppSettings.MIN_FRAGMENT_MAX_CHUNKS,
-                AppSettings.MAX_FRAGMENT_MAX_CHUNKS,
-            )
-        }
+        val knownNodeIds = profiles.allNodes.mapTo(HashSet()) { it.id }
+        val ownPackageName = runCatching { context.packageName }.getOrDefault("")
 
         settings.update { cur ->
-            cur.copy(
-                visualizer = patch.visualizer ?: cur.visualizer,
-                themeMode = patch.themeMode ?: cur.themeMode,
-                language = patch.language ?: cur.language,
-                palette = patch.palette ?: cur.palette,
-                autoConnectOnBoot = patch.autoConnectOnBoot ?: cur.autoConnectOnBoot,
-                autoSelectFastest = patch.autoSelectFastest ?: cur.autoSelectFastest,
-                subscriptionAutoUpdate = patch.subscriptionAutoUpdate ?: cur.subscriptionAutoUpdate,
-                subscriptionUpdateMinutes = validInterval ?: cur.subscriptionUpdateMinutes,
-                routingMode = patch.routingMode ?: cur.routingMode,
-                providerRouting = patch.providerRouting ?: cur.providerRouting,
-                bypassLan = patch.bypassLan ?: cur.bypassLan,
-                blockAds = patch.blockAds ?: cur.blockAds,
-                blockQuic = patch.blockQuic ?: cur.blockQuic,
-                enableIpv6 = patch.enableIpv6 ?: cur.enableIpv6,
-                hijackDns = patch.hijackDns ?: cur.hijackDns,
-                dnsFallback = patch.dnsFallback ?: cur.dnsFallback,
-                remoteDns = cleanRemoteDns ?: cur.remoteDns,
-                directDns = cleanDirectDns ?: cur.directDns,
-                mtu = validMtu ?: cur.mtu,
-                tlsFingerprint = patch.tlsFingerprint ?: cur.tlsFingerprint,
-                fragmentMode = patch.fragmentMode ?: cur.fragmentMode,
-                fragmentScope = patch.fragmentScope ?: cur.fragmentScope,
-                fragmentLength = validFragmentLength ?: cur.fragmentLength,
-                fragmentInterval = validFragmentInterval ?: cur.fragmentInterval,
-                fragmentMaxChunks = validFragmentMaxChunks ?: cur.fragmentMaxChunks,
+            applyRemoteSettingsPatch(
+                current = cur,
+                patch = patch,
+                knownNodeIds = knownNodeIds,
+                ownPackageName = ownPackageName,
             )
         }
 
@@ -392,25 +392,182 @@ class RemoteHost(
     }
 }
 
-private fun AppSettings.toRemoteSettings(): RemoteSettings = RemoteSettings(
+private const val REMOTE_MIN_MTU = 1280
+private const val REMOTE_MAX_MTU = 9000
+private const val REMOTE_MIN_PROBE_TIMEOUT_MILLIS = 1_000
+private const val REMOTE_MAX_PROBE_TIMEOUT_MILLIS = AppSettings.MAX_PROBE_TIMEOUT_MILLIS
+
+internal fun applyRemoteSettingsPatch(
+    current: AppSettings,
+    patch: RemoteSettingsPatch,
+    knownNodeIds: Set<String>? = null,
+    ownPackageName: String = "",
+): AppSettings {
+    val cleanRemoteDns = patch.remoteDns?.trim()?.takeIf { it.isNotBlank() && it.length <= 256 }
+    val cleanDirectDns = patch.directDns?.trim()?.takeIf { it.isNotBlank() && it.length <= 256 }
+    val cleanResolveDohUrl = patch.resolveDohUrl?.trim()?.takeIf {
+        it.length <= 256 && ServerAddressResolver.isValidDohUrl(it)
+    }
+    val cleanProbeUrl = patch.probeUrl?.trim()?.takeIf {
+        it.length <= 256 && ProbeTargets.isValidProbeUrl(it)
+    }
+    val validMtu = patch.mtu?.takeIf { it in REMOTE_MIN_MTU..REMOTE_MAX_MTU }
+    val validInterval = patch.subscriptionUpdateMinutes?.takeIf { it in 15..10080 }
+    val validProbeTimeout = patch.probeTimeoutMillis?.takeIf {
+        it in REMOTE_MIN_PROBE_TIMEOUT_MILLIS..REMOTE_MAX_PROBE_TIMEOUT_MILLIS
+    }
+    val validFragmentLength = patch.fragmentLength
+        ?.let { AppSettings.normalizeRange(it, AppSettings.MIN_FRAGMENT_LENGTH, AppSettings.MAX_FRAGMENT_LENGTH) }
+    val validFragmentInterval = patch.fragmentInterval
+        ?.let { AppSettings.normalizeRange(it, AppSettings.MIN_FRAGMENT_INTERVAL, AppSettings.MAX_FRAGMENT_INTERVAL) }
+    val validFragmentMaxChunks = patch.fragmentMaxChunks?.let { raw ->
+        if (raw.isBlank()) "" else AppSettings.normalizeRange(
+            raw,
+            AppSettings.MIN_FRAGMENT_MAX_CHUNKS,
+            AppSettings.MAX_FRAGMENT_MAX_CHUNKS,
+        )
+    }
+    val cleanFailoverNodeIds = patch.failoverNodeIds?.let { ids ->
+        ids.asSequence()
+            .map { it.trim() }
+            .filter { id ->
+                id.isNotEmpty() && id.length <= 128 && (knownNodeIds == null || id in knownNodeIds)
+            }
+            .toSet()
+    }
+    val cleanSplitTunnelPackages = patch.splitTunnelPackages?.let { packages ->
+        packages.asSequence()
+            .map { it.trim() }
+            .filter { pkg ->
+                pkg.isNotEmpty() &&
+                    pkg.length <= 256 &&
+                    pkg.none { it.isWhitespace() } &&
+                    pkg != ownPackageName &&
+                    pkg !in SplitTunnelUidPolicy.ALWAYS_OUTSIDE_PACKAGES
+            }
+            .toSet()
+    }
+    val cleanCustomRules = patch.customRules?.let(::sanitizeCustomRules)
+
+    return current.copy(
+        visualizer = patch.visualizer ?: current.visualizer,
+        themeMode = patch.themeMode ?: current.themeMode,
+        language = patch.language ?: current.language,
+        palette = patch.palette ?: current.palette,
+        amoled = patch.amoled ?: current.amoled,
+        settingsMode = patch.settingsMode ?: current.settingsMode,
+        autoConnectOnBoot = patch.autoConnectOnBoot ?: current.autoConnectOnBoot,
+        autoSelectFastest = patch.autoSelectFastest ?: current.autoSelectFastest,
+        subscriptionAutoUpdate = patch.subscriptionAutoUpdate ?: current.subscriptionAutoUpdate,
+        subscriptionUpdateOnStart = patch.subscriptionUpdateOnStart ?: current.subscriptionUpdateOnStart,
+        subscriptionUpdateMinutes = validInterval ?: current.subscriptionUpdateMinutes,
+        autoFailover = patch.autoFailover ?: current.autoFailover,
+        returnHome = patch.returnHome ?: current.returnHome,
+        failoverNodeIds = cleanFailoverNodeIds ?: current.failoverNodeIds,
+        routingMode = patch.routingMode ?: current.routingMode,
+        providerRouting = patch.providerRouting ?: current.providerRouting,
+        bypassLan = patch.bypassLan ?: current.bypassLan,
+        blockAds = patch.blockAds ?: current.blockAds,
+        blockQuic = patch.blockQuic ?: current.blockQuic,
+        splitTunnelMode = patch.splitTunnelMode ?: current.splitTunnelMode,
+        splitTunnelPackages = cleanSplitTunnelPackages ?: current.splitTunnelPackages,
+        customRules = cleanCustomRules ?: current.customRules,
+        enableIpv6 = patch.enableIpv6 ?: current.enableIpv6,
+        hijackDns = patch.hijackDns ?: current.hijackDns,
+        dnsFallback = patch.dnsFallback ?: current.dnsFallback,
+        remoteDns = cleanRemoteDns ?: current.remoteDns,
+        directDns = cleanDirectDns ?: current.directDns,
+        resolveServerAddress = patch.resolveServerAddress ?: current.resolveServerAddress,
+        resolveDohUrl = cleanResolveDohUrl ?: current.resolveDohUrl,
+        mtu = validMtu ?: current.mtu,
+        tlsFingerprint = patch.tlsFingerprint ?: current.tlsFingerprint,
+        fragmentMode = patch.fragmentMode ?: current.fragmentMode,
+        fragmentScope = patch.fragmentScope ?: current.fragmentScope,
+        fragmentLength = validFragmentLength ?: current.fragmentLength,
+        fragmentInterval = validFragmentInterval ?: current.fragmentInterval,
+        fragmentMaxChunks = validFragmentMaxChunks ?: current.fragmentMaxChunks,
+        pingMode = patch.pingMode ?: current.pingMode,
+        probeUrl = cleanProbeUrl ?: current.probeUrl,
+        probeTimeoutMillis = validProbeTimeout ?: current.probeTimeoutMillis,
+    )
+}
+
+internal fun sanitizeCustomRules(raw: CustomRules): CustomRules {
+    val seen = LinkedHashSet<String>()
+    fun cleanList(entries: List<String>): List<String> = buildList {
+        for (entry in entries) {
+            if (entry.length > 256) continue
+            val normalized = CustomRules.normalize(entry) ?: continue
+            if (seen.add(normalized)) add(normalized)
+        }
+    }
+    return CustomRules(
+        proxy = cleanList(raw.proxy),
+        direct = cleanList(raw.direct),
+        block = cleanList(raw.block),
+    )
+}
+
+private fun loadRemoteApps(context: Context): List<RemoteApp> = runCatching {
+    val packageManager = context.packageManager ?: return emptyList()
+    val ownPackage = context.packageName.orEmpty()
+    val alwaysOutside = SplitTunnelUidPolicy.ALWAYS_OUTSIDE_PACKAGES
+    packageManager.getInstalledApplications(0)
+        .asSequence()
+        .filter { info ->
+            info.packageName != ownPackage &&
+                info.packageName !in alwaysOutside
+        }
+        .filter { info ->
+            packageManager.checkPermission(
+                Manifest.permission.INTERNET,
+                info.packageName,
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        .map { info ->
+            val label = runCatching {
+                packageManager.getApplicationLabel(info).toString()
+            }.getOrDefault(info.packageName).ifBlank { info.packageName }
+            RemoteApp(
+                packageName = info.packageName,
+                label = label,
+                system = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+            )
+        }
+        .sortedWith(compareBy({ it.system }, { it.label.lowercase() }, { it.packageName }))
+        .toList()
+}.getOrDefault(emptyList())
+
+internal fun AppSettings.toRemoteSettings(): RemoteSettings = RemoteSettings(
     visualizer = visualizer,
     themeMode = themeMode,
     language = language,
     palette = palette,
+    amoled = amoled,
+    settingsMode = settingsMode,
     autoConnectOnBoot = autoConnectOnBoot,
     autoSelectFastest = autoSelectFastest,
     subscriptionAutoUpdate = subscriptionAutoUpdate,
+    subscriptionUpdateOnStart = subscriptionUpdateOnStart,
     subscriptionUpdateMinutes = subscriptionUpdateMinutes,
+    autoFailover = autoFailover,
+    returnHome = returnHome,
+    failoverNodeIds = failoverNodeIds,
     routingMode = routingMode,
     providerRouting = providerRouting,
     bypassLan = bypassLan,
     blockAds = blockAds,
     blockQuic = blockQuic,
+    splitTunnelMode = splitTunnelMode,
+    splitTunnelPackages = splitTunnelPackages,
+    customRules = customRules,
     enableIpv6 = enableIpv6,
     hijackDns = hijackDns,
     dnsFallback = dnsFallback,
     remoteDns = remoteDns,
     directDns = directDns,
+    resolveServerAddress = resolveServerAddress,
+    resolveDohUrl = resolveDohUrl,
     mtu = mtu,
     tlsFingerprint = tlsFingerprint,
     fragmentMode = fragmentMode,
@@ -418,6 +575,9 @@ private fun AppSettings.toRemoteSettings(): RemoteSettings = RemoteSettings(
     fragmentLength = fragmentLength,
     fragmentInterval = fragmentInterval,
     fragmentMaxChunks = fragmentMaxChunks,
+    pingMode = pingMode,
+    probeUrl = probeUrl,
+    probeTimeoutMillis = probeTimeoutMillis,
 )
 
 private val BRACKETED_IPV6_PATTERN = Regex("""\[([0-9a-fA-F:.]+)(?:%[^\]\s]+)?\](?::\d{1,5})?""")

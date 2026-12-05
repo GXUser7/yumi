@@ -1,15 +1,21 @@
 package com.mydrop.vpn.ui.screens.remote
 
 import com.mydrop.vpn.core.model.AppSettings
+import com.mydrop.vpn.core.model.CustomRules
 import com.mydrop.vpn.core.model.Palette
+import com.mydrop.vpn.core.model.ProbeTargets
 import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.RoutingMode
+import com.mydrop.vpn.core.model.SettingsMode
+import com.mydrop.vpn.core.model.SplitTunnelMode
 import com.mydrop.vpn.core.model.SubscriptionUserInfo
 import com.mydrop.vpn.core.model.Visualizer
 import com.mydrop.vpn.core.model.WorldMap
 import com.mydrop.vpn.data.RemoteConsoleState
 import com.mydrop.vpn.data.RemoteLinkState
+import com.mydrop.vpn.data.ServerAddressResolver
 import com.mydrop.vpn.remote.REMOTE_PORT
+import com.mydrop.vpn.remote.RemoteApp
 import com.mydrop.vpn.remote.RemoteBond
 import com.mydrop.vpn.remote.RemoteCommand
 import com.mydrop.vpn.remote.RemoteNode
@@ -58,6 +64,7 @@ internal class DebugRemoteSandbox(
                     snapshot = null,
                     nodes = emptyList(),
                     subscriptions = emptyList(),
+                    apps = emptyList(),
                 )
             } else {
                 cur.copy(
@@ -66,6 +73,7 @@ internal class DebugRemoteSandbox(
                     snapshot = cur.cachedSnapshots[target.hostId],
                     nodes = cur.cachedNodes[target.hostId].orEmpty(),
                     subscriptions = cur.cachedSubscriptions[target.hostId].orEmpty(),
+                    apps = cur.cachedApps[target.hostId].orEmpty(),
                 )
             }
         }
@@ -110,9 +118,11 @@ internal class DebugRemoteSandbox(
                 snapshot = nextActive?.let { cur.cachedSnapshots[it.hostId] },
                 nodes = nextActive?.let { cur.cachedNodes[it.hostId].orEmpty() }.orEmpty(),
                 subscriptions = nextActive?.let { cur.cachedSubscriptions[it.hostId].orEmpty() }.orEmpty(),
+                apps = nextActive?.let { cur.cachedApps[it.hostId].orEmpty() }.orEmpty(),
                 cachedSnapshots = cur.cachedSnapshots - hostId,
                 cachedNodes = cur.cachedNodes - hostId,
                 cachedSubscriptions = cur.cachedSubscriptions - hostId,
+                cachedApps = cur.cachedApps - hostId,
             )
         }
     }
@@ -309,21 +319,33 @@ internal class DebugRemoteSandbox(
                 themeMode = patch.themeMode ?: currentSettings.themeMode,
                 language = patch.language ?: currentSettings.language,
                 palette = patch.palette ?: currentSettings.palette,
+                amoled = patch.amoled ?: currentSettings.amoled,
+                settingsMode = patch.settingsMode ?: currentSettings.settingsMode,
                 autoConnectOnBoot = patch.autoConnectOnBoot ?: currentSettings.autoConnectOnBoot,
                 autoSelectFastest = patch.autoSelectFastest ?: currentSettings.autoSelectFastest,
                 subscriptionAutoUpdate = patch.subscriptionAutoUpdate ?: currentSettings.subscriptionAutoUpdate,
+                subscriptionUpdateOnStart = patch.subscriptionUpdateOnStart ?: currentSettings.subscriptionUpdateOnStart,
                 subscriptionUpdateMinutes = patch.subscriptionUpdateMinutes ?: currentSettings.subscriptionUpdateMinutes,
+                autoFailover = patch.autoFailover ?: currentSettings.autoFailover,
+                returnHome = patch.returnHome ?: currentSettings.returnHome,
+                failoverNodeIds = patch.failoverNodeIds ?: currentSettings.failoverNodeIds,
                 routingMode = patch.routingMode ?: currentSettings.routingMode,
                 providerRouting = patch.providerRouting ?: currentSettings.providerRouting,
                 bypassLan = patch.bypassLan ?: currentSettings.bypassLan,
                 blockAds = patch.blockAds ?: currentSettings.blockAds,
                 blockQuic = patch.blockQuic ?: currentSettings.blockQuic,
+                splitTunnelMode = patch.splitTunnelMode ?: currentSettings.splitTunnelMode,
+                splitTunnelPackages = patch.splitTunnelPackages ?: currentSettings.splitTunnelPackages,
+                customRules = patch.customRules ?: currentSettings.customRules,
                 enableIpv6 = patch.enableIpv6 ?: currentSettings.enableIpv6,
                 hijackDns = patch.hijackDns ?: currentSettings.hijackDns,
                 dnsFallback = patch.dnsFallback ?: currentSettings.dnsFallback,
-                remoteDns = patch.remoteDns ?: currentSettings.remoteDns,
-                directDns = patch.directDns ?: currentSettings.directDns,
-                mtu = patch.mtu ?: currentSettings.mtu,
+                remoteDns = patch.remoteDns?.trim()?.takeIf(String::isNotBlank) ?: currentSettings.remoteDns,
+                directDns = patch.directDns?.trim()?.takeIf(String::isNotBlank) ?: currentSettings.directDns,
+                resolveServerAddress = patch.resolveServerAddress ?: currentSettings.resolveServerAddress,
+                resolveDohUrl = patch.resolveDohUrl?.trim()?.takeIf(ServerAddressResolver::isValidDohUrl)
+                    ?: currentSettings.resolveDohUrl,
+                mtu = patch.mtu?.takeIf { it in REMOTE_MIN_MTU..REMOTE_MAX_MTU } ?: currentSettings.mtu,
                 tlsFingerprint = patch.tlsFingerprint ?: currentSettings.tlsFingerprint,
                 fragmentMode = patch.fragmentMode ?: currentSettings.fragmentMode,
                 fragmentScope = patch.fragmentScope ?: currentSettings.fragmentScope,
@@ -340,6 +362,11 @@ internal class DebugRemoteSandbox(
                         AppSettings.MAX_FRAGMENT_MAX_CHUNKS,
                     )
                 } ?: currentSettings.fragmentMaxChunks,
+                pingMode = patch.pingMode ?: currentSettings.pingMode,
+                probeUrl = patch.probeUrl?.trim()?.takeIf(ProbeTargets::isValidProbeUrl) ?: currentSettings.probeUrl,
+                probeTimeoutMillis = patch.probeTimeoutMillis
+                    ?.takeIf { it in REMOTE_MIN_PROBE_TIMEOUT_MILLIS..REMOTE_MAX_PROBE_TIMEOUT_MILLIS }
+                    ?: currentSettings.probeTimeoutMillis,
             )
             val updatedSnap = snap.copy(settings = updatedSettings)
             val updatedBonds = cur.bonds.map { b ->
@@ -584,6 +611,22 @@ internal class DebugRemoteSandbox(
             val subsBedroom = listOf(subsLiving.first())
             val nodesBedroom = nodesLiving.take(6)
 
+            val appsLiving = listOf(
+                RemoteApp("com.google.android.youtube.tv", "YouTube", system = false),
+                RemoteApp("com.teamsmart.videomanager.tv", "SmartTube", system = false),
+                RemoteApp("com.netflix.ninja", "Netflix", system = false),
+                RemoteApp("tv.twitch.android.app", "Twitch", system = false),
+                RemoteApp("ru.kinopoisk", "Кинопоиск", system = false),
+                RemoteApp("ru.rutube.app", "RUTUBE", system = false),
+                RemoteApp("com.plexapp.android", "Plex", system = false),
+                RemoteApp("org.xbmc.kodi", "Kodi", system = false),
+                RemoteApp("org.videolan.vlc", "VLC", system = false),
+                RemoteApp("com.google.android.tvlauncher", "Android TV Home", system = true),
+                RemoteApp("com.android.vending", "Google Play Store", system = true),
+                RemoteApp("com.google.android.gms", "Google Play services", system = true),
+            )
+            val appsBedroom = appsLiving.filterNot { it.packageName == "org.xbmc.kodi" }
+
             val snapLiving = RemoteSnapshot(
                 hostName = livingBond.hostName,
                 state = RemoteTunnelState.On,
@@ -593,11 +636,24 @@ internal class DebugRemoteSandbox(
                 uploadBytesPerSecond = 340_000L,
                 nodesRevision = 1,
                 subscriptionsRevision = 1,
+                appsRevision = 1,
+                apps = appsLiving,
                 settings = RemoteSettings(
                     visualizer = Visualizer.Waves,
                     palette = Palette.Glacier,
+                    amoled = true,
+                    settingsMode = SettingsMode.Advanced,
                     routingMode = RoutingMode.Rules,
                     blockAds = true,
+                    autoFailover = true,
+                    failoverNodeIds = setOf("demo-nl-1", "demo-fi-1"),
+                    splitTunnelMode = SplitTunnelMode.BlockList,
+                    splitTunnelPackages = setOf("ru.kinopoisk", "ru.rutube.app"),
+                    customRules = CustomRules(
+                        proxy = listOf("domain:youtube.com"),
+                        direct = listOf("geosite:category-ru"),
+                        block = listOf("domain:doubleclick.net"),
+                    ),
                 ),
             )
             val snapBedroom = RemoteSnapshot(
@@ -606,9 +662,12 @@ internal class DebugRemoteSandbox(
                 selectedNodeId = "demo-nl-1",
                 nodesRevision = 1,
                 subscriptionsRevision = 1,
+                appsRevision = 1,
+                apps = appsBedroom,
                 settings = RemoteSettings(
                     visualizer = Visualizer.Planet,
                     palette = Palette.Lilac,
+                    settingsMode = SettingsMode.Simple,
                     routingMode = RoutingMode.Global,
                 ),
             )
@@ -630,6 +689,7 @@ internal class DebugRemoteSandbox(
                 snapshot = snapLiving,
                 nodes = nodesLiving,
                 subscriptions = subsLiving,
+                apps = appsLiving,
                 cachedSnapshots = mapOf(
                     HOST_LIVING to snapLiving,
                     HOST_BEDROOM to snapBedroom,
@@ -641,6 +701,10 @@ internal class DebugRemoteSandbox(
                 cachedSubscriptions = mapOf(
                     HOST_LIVING to subsLiving,
                     HOST_BEDROOM to subsBedroom,
+                ),
+                cachedApps = mapOf(
+                    HOST_LIVING to appsLiving,
+                    HOST_BEDROOM to appsBedroom,
                 ),
             )
         }

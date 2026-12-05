@@ -368,6 +368,7 @@ class AppContainer(context: Context) {
         launcher = tunnelLauncher,
         latencyTester = latencyTester,
         subscriptionRefresher = subscriptionRefresher,
+        installedApps = installedApps,
     )
 
     /**

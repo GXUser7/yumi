@@ -1,11 +1,17 @@
 package com.mydrop.vpn.remote
 
 import com.mydrop.vpn.core.model.AppLanguage
+import com.mydrop.vpn.core.model.CustomRules
 import com.mydrop.vpn.core.model.FragmentMode
 import com.mydrop.vpn.core.model.FragmentScope
+import com.mydrop.vpn.core.model.LatencyResult
 import com.mydrop.vpn.core.model.Palette
+import com.mydrop.vpn.core.model.PingMode
+import com.mydrop.vpn.core.model.ProbeTargets
 import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.RoutingMode
+import com.mydrop.vpn.core.model.SettingsMode
+import com.mydrop.vpn.core.model.SplitTunnelMode
 import com.mydrop.vpn.core.model.SubscriptionUserInfo
 import com.mydrop.vpn.core.model.ThemeMode
 import com.mydrop.vpn.core.model.TlsFingerprintOverride
@@ -216,26 +222,45 @@ data class RemoteSubscription(
     val refreshing: Boolean = false,
 )
 
+/** One installed application on the television that can be selected for split tunneling. */
+@Serializable
+data class RemoteApp(
+    val packageName: String,
+    val label: String,
+    val system: Boolean = false,
+)
+
 @Serializable
 data class RemoteSettings(
     val visualizer: Visualizer = Visualizer.Waves,
     val themeMode: ThemeMode = ThemeMode.System,
     val language: AppLanguage = AppLanguage.System,
     val palette: Palette = Palette.Glacier,
+    val amoled: Boolean = false,
+    val settingsMode: SettingsMode = SettingsMode.Simple,
     val autoConnectOnBoot: Boolean = false,
     val autoSelectFastest: Boolean = false,
     val subscriptionAutoUpdate: Boolean = true,
+    val subscriptionUpdateOnStart: Boolean = true,
     val subscriptionUpdateMinutes: Int = 360,
+    val autoFailover: Boolean = false,
+    val returnHome: Boolean = true,
+    val failoverNodeIds: Set<String> = emptySet(),
     val routingMode: RoutingMode = RoutingMode.Rules,
     val providerRouting: Boolean = false,
     val bypassLan: Boolean = true,
     val blockAds: Boolean = false,
     val blockQuic: Boolean = false,
+    val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.Off,
+    val splitTunnelPackages: Set<String> = emptySet(),
+    val customRules: CustomRules = CustomRules(),
     val enableIpv6: Boolean = false,
     val hijackDns: Boolean = true,
     val dnsFallback: Boolean = true,
     val remoteDns: String = "https://1.1.1.1/dns-query",
     val directDns: String = "8.8.8.8",
+    val resolveServerAddress: Boolean = true,
+    val resolveDohUrl: String = "https://1.1.1.1/dns-query",
     val mtu: Int = 9000,
     val tlsFingerprint: TlsFingerprintOverride = TlsFingerprintOverride.Auto,
     val fragmentMode: FragmentMode = FragmentMode.Off,
@@ -243,6 +268,9 @@ data class RemoteSettings(
     val fragmentLength: String = "10-20",
     val fragmentInterval: String = "10-20",
     val fragmentMaxChunks: String = "",
+    val pingMode: PingMode = PingMode.UrlTest,
+    val probeUrl: String = ProbeTargets.DEFAULT_URL,
+    val probeTimeoutMillis: Int = LatencyResult.TIMEOUT_MILLIS,
 )
 
 @Serializable
@@ -251,20 +279,31 @@ data class RemoteSettingsPatch(
     val themeMode: ThemeMode? = null,
     val language: AppLanguage? = null,
     val palette: Palette? = null,
+    val amoled: Boolean? = null,
+    val settingsMode: SettingsMode? = null,
     val autoConnectOnBoot: Boolean? = null,
     val autoSelectFastest: Boolean? = null,
     val subscriptionAutoUpdate: Boolean? = null,
+    val subscriptionUpdateOnStart: Boolean? = null,
     val subscriptionUpdateMinutes: Int? = null,
+    val autoFailover: Boolean? = null,
+    val returnHome: Boolean? = null,
+    val failoverNodeIds: Set<String>? = null,
     val routingMode: RoutingMode? = null,
     val providerRouting: Boolean? = null,
     val bypassLan: Boolean? = null,
     val blockAds: Boolean? = null,
     val blockQuic: Boolean? = null,
+    val splitTunnelMode: SplitTunnelMode? = null,
+    val splitTunnelPackages: Set<String>? = null,
+    val customRules: CustomRules? = null,
     val enableIpv6: Boolean? = null,
     val hijackDns: Boolean? = null,
     val dnsFallback: Boolean? = null,
     val remoteDns: String? = null,
     val directDns: String? = null,
+    val resolveServerAddress: Boolean? = null,
+    val resolveDohUrl: String? = null,
     val mtu: Int? = null,
     val tlsFingerprint: TlsFingerprintOverride? = null,
     val fragmentMode: FragmentMode? = null,
@@ -272,6 +311,9 @@ data class RemoteSettingsPatch(
     val fragmentLength: String? = null,
     val fragmentInterval: String? = null,
     val fragmentMaxChunks: String? = null,
+    val pingMode: PingMode? = null,
+    val probeUrl: String? = null,
+    val probeTimeoutMillis: Int? = null,
 )
 
 /**
@@ -304,6 +346,8 @@ data class RemoteSnapshot(
     val pingingNodeIds: Set<String> = emptySet(),
     val subscriptionsRevision: Int = 0,
     val subscriptions: List<RemoteSubscription>? = null,
+    val appsRevision: Int = 0,
+    val apps: List<RemoteApp>? = null,
     val settings: RemoteSettings? = null,
 )
 

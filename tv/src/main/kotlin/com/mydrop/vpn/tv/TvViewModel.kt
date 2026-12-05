@@ -6,8 +6,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.mydrop.vpn.core.model.AppSettings
+import com.mydrop.vpn.core.model.CountryFilterMode
 import com.mydrop.vpn.core.model.LatencyResult
+import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.ProxyNode
+import com.mydrop.vpn.core.model.ServerSort
+import com.mydrop.vpn.core.model.SpeedPhase
+import com.mydrop.vpn.core.model.SpeedTestState
 import com.mydrop.vpn.core.model.Subscription
 import com.mydrop.vpn.core.model.TrafficStats
 import com.mydrop.vpn.core.model.UpdateState
@@ -20,14 +25,18 @@ import com.mydrop.vpn.pairing.PairingReceiverState
 import com.mydrop.vpn.pairing.PairingResult
 import com.mydrop.vpn.remote.RemoteInvite
 import com.mydrop.vpn.remote.RemotePeer
+import com.mydrop.vpn.vpn.XrayCore
 import java.net.URI
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class TvUiState(
@@ -49,7 +58,18 @@ class TvViewModel(
     private val _permissionRequests = MutableSharedFlow<Intent>(extraBufferCapacity = 1)
     val permissionRequests = _permissionRequests.asSharedFlow()
     private var pendingConnectNodeId: String? = null
-    private val pingCoordinator = FilteredPingCoordinator(viewModelScope, container.profiles::recordLatency)
+    private val pingCoordinator = FilteredPingCoordinator.batched(
+        scope = viewModelScope,
+        recordLatencies = container.profiles::recordLatencies,
+    )
+    private var pingJob: Job? = null
+
+    val pingingNodeIds: StateFlow<Set<String>> = pingCoordinator.pingingNodeIds
+    val installedAppsChanges: StateFlow<Long> = container.installedApps.changes
+
+    private val _speedTest = MutableStateFlow(SpeedTestState())
+    val speedTest: StateFlow<SpeedTestState> = _speedTest.asStateFlow()
+    private var speedTestJob: Job? = null
 
     val uiState: StateFlow<TvUiState> = combine(
         container.profiles.state,
@@ -175,18 +195,153 @@ class TvViewModel(
         }
     }
 
+    /* ── Server filters & latency ────────────────────────────────────────────────────────── */
+
+    fun cycleServerSort() {
+        updateSettings { it.copy(serverSort = TvServerFilter.nextSort(it.serverSort)) }
+    }
+
+    fun toggleServerProtocol(protocol: Protocol) {
+        updateSettings { settings ->
+            val updated = if (protocol in settings.serverFilterProtocols) {
+                settings.serverFilterProtocols - protocol
+            } else {
+                settings.serverFilterProtocols + protocol
+            }
+            settings.copy(serverFilterProtocols = updated)
+        }
+    }
+
+    fun clearServerProtocols() {
+        updateSettings { it.copy(serverFilterProtocols = emptySet()) }
+    }
+
+    fun toggleServerCountry(code: String) {
+        updateSettings { settings ->
+            val updated = if (code in settings.serverFilterCountries) {
+                settings.serverFilterCountries - code
+            } else {
+                settings.serverFilterCountries + code
+            }
+            settings.copy(serverFilterCountries = updated)
+        }
+    }
+
+    fun setServerCountryMode(mode: CountryFilterMode) {
+        updateSettings { it.copy(serverFilterCountryMode = mode) }
+    }
+
+    fun clearServerCountries() {
+        updateSettings { it.copy(serverFilterCountries = emptySet()) }
+    }
+
+    fun resetServerFilters() {
+        updateSettings {
+            it.copy(
+                serverSort = ServerSort.Default,
+                serverFilterProtocols = emptySet(),
+                serverFilterCountries = emptySet(),
+                serverFilterCountryMode = CountryFilterMode.Include,
+            )
+        }
+    }
+
     fun pingAll() {
-        val nodes = container.profiles.nodes
-        pingCoordinator.ping(
+        if (pingJob?.isActive == true || pingCoordinator.isRunning) return
+        val settings = container.settings.value
+        val profileState = container.profiles.state.value
+        val nodes = TvServerFilter.apply(
+            nodes = profileState.visibleNodes,
+            latencies = profileState.latencies,
+            settings = settings,
+        )
+        if (nodes.isEmpty()) {
+            if (profileState.visibleNodes.isNotEmpty()) {
+                _messages.tryEmit(applicationContext.getString(R.string.tv_servers_filter_empty))
+            }
+            return
+        }
+        pingJob = pingCoordinator.ping(
             nodes = nodes,
-            mode = container.settings.value.pingMode,
+            mode = settings.pingMode,
             measure = { targetNodes, mode, onResult ->
                 container.latencyTester.measureAll(targetNodes, mode, onResult)
+            },
+            onComplete = {
+                _messages.emit(applicationContext.getString(R.string.tv_latency_done))
             },
         )
     }
 
+    fun cancelPing() {
+        pingJob?.cancel()
+        pingJob = null
+    }
+
+    /* ── Speed test ──────────────────────────────────────────────────────────────────────── */
+
+    fun startSpeedTest() {
+        if (speedTestJob?.isActive == true) return
+        val connected = uiState.value.vpnState is VpnState.Connected
+        val throughTunnel = connected && container.tunnel.isReal && XrayCore.running
+        val serverName = uiState.value.selectedNode?.name
+
+        speedTestJob = viewModelScope.launch {
+            val current = mutableListOf<Long>()
+            var downloadTrace = emptyList<Long>()
+            var uploadTrace = emptyList<Long>()
+            var tracedPhase: SpeedPhase? = null
+
+            container.speedTester.measure(throughTunnel, serverName).collect { measured ->
+                if (measured.phase != tracedPhase) {
+                    when (tracedPhase) {
+                        SpeedPhase.Download -> downloadTrace = current.toList()
+                        SpeedPhase.Upload -> uploadTrace = current.toList()
+                        else -> Unit
+                    }
+                    current.clear()
+                    tracedPhase = measured.phase
+                }
+                if (measured.running) {
+                    current += measured.liveBytesPerSecond
+                    while (current.size > TRACE_SAMPLES) current.removeAt(0)
+                }
+
+                _speedTest.value = measured.copy(
+                    series = current.toList(),
+                    downloadSeries = if (measured.phase == SpeedPhase.Download) {
+                        current.toList()
+                    } else {
+                        downloadTrace
+                    },
+                    uploadSeries = if (measured.phase == SpeedPhase.Upload) {
+                        current.toList()
+                    } else {
+                        uploadTrace
+                    },
+                )
+            }
+        }
+    }
+
+    fun stopSpeedTest() {
+        speedTestJob?.cancel()
+        speedTestJob = null
+        _speedTest.update {
+            it.copy(phase = SpeedPhase.Idle, liveBytesPerSecond = 0, phaseProgress = 0f)
+        }
+    }
+
+    fun resetSpeedTest() {
+        speedTestJob?.cancel()
+        speedTestJob = null
+        _speedTest.value = SpeedTestState()
+    }
+
+    /* ── Tunnel ──────────────────────────────────────────────────────────────────────────── */
+
     fun toggleConnection() {
+        if (uiState.value.vpnState is VpnState.Disconnecting) return
         if (uiState.value.vpnState.isActive) {
             container.tunnelLauncher.disconnect()
             return
@@ -230,6 +385,8 @@ class TvViewModel(
     fun dismissUpdate() = container.updates.clear()
 
     override fun onCleared() {
+        pingJob?.cancel()
+        speedTestJob?.cancel()
         receiver.stop()
         // The remote host itself keeps running: it belongs to the process, not to this screen.
         host?.stopPairing()
@@ -242,5 +399,9 @@ class TvViewModel(
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
             TvViewModel(container, applicationContext) as T
+    }
+
+    private companion object {
+        const val TRACE_SAMPLES = 64
     }
 }

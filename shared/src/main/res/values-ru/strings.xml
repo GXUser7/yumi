@@ -863,6 +863,20 @@
     <string name="remote_palette_title">Палитра</string>
     <string name="remote_routing_title">Маршрутизация</string>
     <string name="remote_settings_updated">Настройка отправлена на телевизор</string>
+    <string name="remote_tv_apps_title">Приложения ТВ</string>
+    <string name="remote_tv_apps_empty">Телевизор ещё не передал список приложений. Обновите Yumi на ТВ или переподключитесь.</string>
+    <string name="remote_tv_apps_not_found">Приложения по запросу «%1$s» не найдены</string>
+    <string name="remote_tv_apps_show_system">Системные</string>
+    <string name="remote_tv_apps_system_badge">Системное</string>
+    <string name="remote_tv_apps_selected_count">Выбрано: %1$d</string>
+    <string name="remote_failover_pool_title">Серверы подмены на ТВ</string>
+    <string name="remote_failover_search">Поиск сервера</string>
+    <string name="remote_custom_rules_summary">Через VPN: %1$d · Напрямую: %2$d · Блок: %3$d</string>
+    <string name="remote_probe_timeout_hint">От 1000 до 30000 мс</string>
+    <string name="remote_probe_timeout_error">Допустимо от 1000 до 30000 мс</string>
+    <string name="remote_boot_subtitle">Поднимать туннель после перезагрузки телевизора</string>
+    <string name="remote_simple_boot_subtitle">Автоматически запускать VPN, когда телевизор включится</string>
+    <string name="remote_simple_more_subtitle">Открыть «Под капотом» — DNS, свои правила, подмена серверов и пробы</string>
 
     <!-- ======================================================= Виджет 1x1 -->
 

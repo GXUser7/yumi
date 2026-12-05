@@ -66,7 +66,7 @@ class TvActivity : ComponentActivity() {
                 // for the phone's wallpaper here.
                 dynamicColor = false,
                 palette = state.settings.palette,
-                amoled = false,
+                amoled = state.settings.amoled,
             ) {
                 YumiTvApp(viewModel)
             }

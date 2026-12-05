@@ -1,0 +1,4 @@
+- Improved overnight & Doze stability: background subscription auto-updates now pause while VPN is off and app is backgrounded (fixing Android 17 cached EXCESSIVE_CPU_USAGE kills), screen-off Doze maintenance windows no longer churn core restarts, and FGS/FailoverWatchdog guards were hardened.
+- Diagnostics & logs: fixed multi-thread SimpleDateFormat race in DiagnosticLog, preloaded recent yumi.log tail into the in-app Logs screen on startup, and added uncaught crash + ApplicationExitInfo recording.
+- Rebuilt Xray core (libyumi.aar): fixed closed instance memory leaks, added 128 MiB Android soft memory limit + FreeOSMemory on stop, fixed InitSystemDialer race and gVisor TUN eventfd leak.
+- Upgraded Android TV Remote controls: manage TV split-tunnel apps, custom routing rules, failover pool, Simple/Advanced mode, AMOLED, DoH server resolve, and probe settings from your phone.

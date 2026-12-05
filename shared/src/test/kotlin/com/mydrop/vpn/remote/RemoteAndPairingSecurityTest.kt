@@ -1,9 +1,13 @@
 package com.mydrop.vpn.remote
 
 import com.mydrop.vpn.core.model.AppLanguage
+import com.mydrop.vpn.core.model.CustomRules
 import com.mydrop.vpn.core.model.Palette
+import com.mydrop.vpn.core.model.PingMode
 import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.RoutingMode
+import com.mydrop.vpn.core.model.SettingsMode
+import com.mydrop.vpn.core.model.SplitTunnelMode
 import com.mydrop.vpn.core.model.SubscriptionUserInfo
 import com.mydrop.vpn.core.model.ThemeMode
 import com.mydrop.vpn.core.model.Visualizer
@@ -95,21 +99,46 @@ class RemoteAndPairingSecurityTest {
                     userInfo = SubscriptionUserInfo(100L, 200L, 1000L),
                 ),
             ),
+            appsRevision = 2,
+            apps = listOf(
+                RemoteApp(
+                    packageName = "com.netflix.ninja",
+                    label = "Netflix",
+                    system = false,
+                ),
+            ),
             settings = RemoteSettings(
                 visualizer = Visualizer.Planet,
                 themeMode = ThemeMode.Dark,
                 language = AppLanguage.Russian,
                 palette = Palette.Mint,
+                amoled = true,
+                settingsMode = SettingsMode.Advanced,
+                subscriptionUpdateOnStart = true,
+                autoFailover = true,
+                returnHome = true,
+                failoverNodeIds = setOf("n1"),
                 routingMode = RoutingMode.Rules,
                 bypassLan = true,
                 blockAds = true,
+                splitTunnelMode = SplitTunnelMode.AllowList,
+                splitTunnelPackages = setOf("com.netflix.ninja"),
+                customRules = CustomRules(direct = listOf("domain:example.org")),
                 remoteDns = "https://1.1.1.1/dns-query",
                 directDns = "8.8.8.8",
+                resolveServerAddress = true,
+                resolveDohUrl = "https://1.1.1.1/dns-query",
                 mtu = 1500,
+                pingMode = PingMode.UrlTest,
+                probeUrl = "http://cp.cloudflare.com/generate_204",
+                probeTimeoutMillis = 5_000,
             ),
         )
         val encoded = RemoteCrypto.json.encodeToString(snapshot)
-        assertFalse(encoded.contains("server", ignoreCase = true))
+        // Only the boolean setting key `resolveServerAddress` legitimately contains "server";
+        // no proxy server address/port/credential fields or TUN IPs may appear on the wire.
+        val withoutKnownSettingKey = encoded.replace("\"resolveServerAddress\":", "")
+        assertFalse(withoutKnownSettingKey.contains("server", ignoreCase = true))
         assertFalse(encoded.contains("password", ignoreCase = true))
         assertFalse(encoded.contains("uuid", ignoreCase = true))
         assertFalse(encoded.contains(XrayConfigFactory.TUN_ADDRESS_V4))
@@ -165,7 +194,7 @@ class RemoteAndPairingSecurityTest {
     }
 
     @Test
-    fun `shared AndroidManifest enforces non-exported MyDropVpnService and FileProvider`() {
+    fun `shared AndroidManifest enforces non-exported MyDropVpnService, FileProvider, and shared TV-mobile permissions`() {
         val manifestFile = listOf(
             File("src/main/AndroidManifest.xml"),
             File("shared/src/main/AndroidManifest.xml"),
@@ -174,6 +203,18 @@ class RemoteAndPairingSecurityTest {
         assertTrue(text.contains("MyDropVpnService"))
         assertTrue(text.contains("android:permission=\"android.permission.BIND_VPN_SERVICE\""))
         assertTrue(text.contains("android:exported=\"false\""))
+        assertTrue(text.contains("android.permission.WAKE_LOCK"))
+        assertTrue(text.contains("android.permission.QUERY_ALL_PACKAGES"))
+
+        val appManifestFile = listOf(
+            File("../app/src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+        ).firstOrNull { it.isFile }
+        if (appManifestFile != null) {
+            val appText = appManifestFile.readText()
+            assertFalse(appText.contains("android.permission.WAKE_LOCK"))
+            assertFalse(appText.contains("android.permission.QUERY_ALL_PACKAGES"))
+        }
     }
 
     @Test

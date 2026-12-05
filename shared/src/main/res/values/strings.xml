@@ -861,6 +861,20 @@ Send it here: %2$s</string>
     <string name="remote_palette_title">Palette</string>
     <string name="remote_routing_title">Routing mode</string>
     <string name="remote_settings_updated">Setting sent to TV</string>
+    <string name="remote_tv_apps_title">TV apps</string>
+    <string name="remote_tv_apps_empty">The TV has not reported its installed apps yet. Update Yumi on the TV or reconnect.</string>
+    <string name="remote_tv_apps_not_found">No apps matching “%1$s”</string>
+    <string name="remote_tv_apps_show_system">System apps</string>
+    <string name="remote_tv_apps_system_badge">System</string>
+    <string name="remote_tv_apps_selected_count">Selected: %1$d</string>
+    <string name="remote_failover_pool_title">TV failover servers</string>
+    <string name="remote_failover_search">Find a server</string>
+    <string name="remote_custom_rules_summary">Via VPN: %1$d · Direct: %2$d · Block: %3$d</string>
+    <string name="remote_probe_timeout_hint">From 1000 to 30000 ms</string>
+    <string name="remote_probe_timeout_error">Allowed range is 1000 to 30000 ms</string>
+    <string name="remote_boot_subtitle">Raise the tunnel after the TV restarts</string>
+    <string name="remote_simple_boot_subtitle">Reconnect VPN automatically when the TV boots up</string>
+    <string name="remote_simple_more_subtitle">Switch to “Under the hood” for DNS, custom rules, failover pool, and probes</string>
 
     <!-- ======================================================= 1x1 widget -->
 

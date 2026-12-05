@@ -1,5 +1,6 @@
 package com.mydrop.vpn.data
 
+import com.mydrop.vpn.remote.RemoteApp
 import com.mydrop.vpn.remote.RemoteBond
 import com.mydrop.vpn.remote.RemoteClient
 import com.mydrop.vpn.remote.RemoteCommand
@@ -51,9 +52,11 @@ data class RemoteConsoleState(
      */
     val nodes: List<RemoteNode> = emptyList(),
     val subscriptions: List<RemoteSubscription> = emptyList(),
+    val apps: List<RemoteApp> = emptyList(),
     val cachedSnapshots: Map<String, RemoteSnapshot> = emptyMap(),
     val cachedNodes: Map<String, List<RemoteNode>> = emptyMap(),
     val cachedSubscriptions: Map<String, List<RemoteSubscription>> = emptyMap(),
+    val cachedApps: Map<String, List<RemoteApp>> = emptyMap(),
     val pairing: Boolean = false,
 )
 
@@ -129,6 +132,7 @@ class RemoteConsole(
                 snapshot = null,
                 nodes = emptyList(),
                 subscriptions = emptyList(),
+                apps = emptyList(),
             )
             look()
             return
@@ -143,6 +147,7 @@ class RemoteConsole(
             snapshot = cur.cachedSnapshots[bond.hostId],
             nodes = cur.cachedNodes[bond.hostId].orEmpty(),
             subscriptions = cur.cachedSubscriptions[bond.hostId].orEmpty(),
+            apps = cur.cachedApps[bond.hostId].orEmpty(),
         )
         outbox = Channel(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         loop = scope.launch { run(bond, initialSearch = forceSearch) }
@@ -196,10 +201,12 @@ class RemoteConsole(
                 cachedSnapshots = cur.cachedSnapshots - hostId,
                 cachedNodes = cur.cachedNodes - hostId,
                 cachedSubscriptions = cur.cachedSubscriptions - hostId,
+                cachedApps = cur.cachedApps - hostId,
                 active = if (wasActive) null else cur.active,
                 snapshot = if (wasActive) null else cur.snapshot,
                 nodes = if (wasActive) emptyList() else cur.nodes,
                 subscriptions = if (wasActive) emptyList() else cur.subscriptions,
+                apps = if (wasActive) emptyList() else cur.apps,
             )
         }
         if (wasActive) {
@@ -253,36 +260,14 @@ class RemoteConsole(
         }
     }
 
-    private fun receive(hostId: String, snapshot: RemoteSnapshot) {
+    internal fun receive(hostId: String, snapshot: RemoteSnapshot) {
         store.rememberMeta(
             hostId = hostId,
             hostName = snapshot.hostName,
             palette = snapshot.settings?.palette,
             visualizer = snapshot.settings?.visualizer,
         )
-        val current = _state.value
-        val updatedNodes = snapshot.nodes ?: current.cachedNodes[hostId].orEmpty()
-        val updatedSubs = snapshot.subscriptions ?: current.cachedSubscriptions[hostId].orEmpty()
-        val nextSnapshots = current.cachedSnapshots + (hostId to snapshot)
-        val nextNodes = current.cachedNodes + (hostId to updatedNodes)
-        val nextSubs = current.cachedSubscriptions + (hostId to updatedSubs)
-        _state.value = if (current.active?.hostId == hostId) {
-            current.copy(
-                link = RemoteLinkState.Online,
-                snapshot = snapshot,
-                nodes = updatedNodes,
-                subscriptions = updatedSubs,
-                cachedSnapshots = nextSnapshots,
-                cachedNodes = nextNodes,
-                cachedSubscriptions = nextSubs,
-            )
-        } else {
-            current.copy(
-                cachedSnapshots = nextSnapshots,
-                cachedNodes = nextNodes,
-                cachedSubscriptions = nextSubs,
-            )
-        }
+        _state.value = mergeRemoteSnapshot(_state.value, hostId, snapshot)
     }
 
     /** Where to knock: the remembered address, or whatever the network says now. */
@@ -299,6 +284,40 @@ class RemoteConsole(
         const val RETRY_MILLIS = 2_500L
         const val LOST = "lost"
         const val OFF_NETWORK = "off-network"
+    }
+}
+
+internal fun mergeRemoteSnapshot(
+    current: RemoteConsoleState,
+    hostId: String,
+    snapshot: RemoteSnapshot,
+): RemoteConsoleState {
+    val updatedNodes = snapshot.nodes ?: current.cachedNodes[hostId].orEmpty()
+    val updatedSubs = snapshot.subscriptions ?: current.cachedSubscriptions[hostId].orEmpty()
+    val updatedApps = snapshot.apps ?: current.cachedApps[hostId].orEmpty()
+    val nextSnapshots = current.cachedSnapshots + (hostId to snapshot)
+    val nextNodes = current.cachedNodes + (hostId to updatedNodes)
+    val nextSubs = current.cachedSubscriptions + (hostId to updatedSubs)
+    val nextApps = current.cachedApps + (hostId to updatedApps)
+    return if (current.active?.hostId == hostId) {
+        current.copy(
+            link = RemoteLinkState.Online,
+            snapshot = snapshot,
+            nodes = updatedNodes,
+            subscriptions = updatedSubs,
+            apps = updatedApps,
+            cachedSnapshots = nextSnapshots,
+            cachedNodes = nextNodes,
+            cachedSubscriptions = nextSubs,
+            cachedApps = nextApps,
+        )
+    } else {
+        current.copy(
+            cachedSnapshots = nextSnapshots,
+            cachedNodes = nextNodes,
+            cachedSubscriptions = nextSubs,
+            cachedApps = nextApps,
+        )
     }
 }
 

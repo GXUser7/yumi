@@ -8,8 +8,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -21,18 +23,18 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -40,16 +42,23 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.NetworkPing
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Spa
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -58,8 +67,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,15 +86,24 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.mydrop.vpn.core.format.daysUntil
 import com.mydrop.vpn.core.model.AppLanguage
 import com.mydrop.vpn.core.model.AppSettings
+import com.mydrop.vpn.core.model.CountryFilterMode
+import com.mydrop.vpn.core.model.CustomRules
 import com.mydrop.vpn.core.model.FragmentMode
 import com.mydrop.vpn.core.model.FragmentScope
 import com.mydrop.vpn.core.model.LatencyResult
 import com.mydrop.vpn.core.model.Palette
+import com.mydrop.vpn.core.model.PingMode
+import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.ProxyNode
 import com.mydrop.vpn.core.model.RoutingMode
+import com.mydrop.vpn.core.model.ServerSort
+import com.mydrop.vpn.core.model.SettingsMode
+import com.mydrop.vpn.core.model.SplitTunnelMode
 import com.mydrop.vpn.core.model.Subscription
+import com.mydrop.vpn.core.model.SubscriptionUserInfo
 import com.mydrop.vpn.core.model.ThemeMode
 import com.mydrop.vpn.core.model.TlsFingerprintOverride
 import com.mydrop.vpn.core.model.UpdateState
@@ -95,11 +111,12 @@ import com.mydrop.vpn.core.model.Visualizer
 import com.mydrop.vpn.pairing.PairingReceiverState
 import com.mydrop.vpn.remote.RemoteInvite
 import com.mydrop.vpn.remote.RemotePeer
+import com.mydrop.vpn.shared.R as SharedR
 import com.mydrop.vpn.ui.components.QrCode
 import com.mydrop.vpn.ui.components.ShapeSpinner
 import com.mydrop.vpn.ui.theme.LocalSemanticColors
-import com.mydrop.vpn.ui.theme.scheme
 import com.mydrop.vpn.ui.theme.MonoStyle
+import com.mydrop.vpn.ui.theme.scheme
 
 /**
  * Margin for the screens behind the navigation rail.
@@ -124,62 +141,221 @@ private val SectionBottomInset = ScreenInset
 @Composable
 fun TvServersScreen(
     state: TvUiState,
+    pingingNodeIds: Set<String> = emptySet(),
     onSelect: (ProxyNode) -> Unit,
     onMeasure: () -> Unit,
+    onCancelPing: () -> Unit = {},
+    onCycleSort: () -> Unit = {},
+    onToggleProtocol: (Protocol) -> Unit = {},
+    onClearProtocols: () -> Unit = {},
+    onToggleCountry: (String) -> Unit = {},
+    onCountryModeChange: (CountryFilterMode) -> Unit = {},
+    onClearCountries: () -> Unit = {},
+    onResetFilters: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val activeId = state.vpnState.activeNodeId
+    var showProtocolsDialog by rememberSaveable { mutableStateOf(false) }
+    var showCountriesDialog by rememberSaveable { mutableStateOf(false) }
+
+    val protocolFacets = remember(state.nodes) { TvServerFilter.extractProtocolFacets(state.nodes) }
+    val countryFacets = remember(state.nodes) { TvServerFilter.extractCountryFacets(state.nodes) }
+    val resolved = remember(
+        state.nodes,
+        state.settings.serverSort,
+        state.settings.serverFilterProtocols,
+        state.settings.serverFilterCountries,
+        state.settings.serverFilterCountryMode,
+    ) {
+        TvServerFilter.resolve(state.nodes, state.settings)
+    }
+    val latencyKey = if (state.settings.serverSort == ServerSort.Latency) state.latencies else emptyMap()
+    val displayedNodes = remember(
+        state.nodes,
+        latencyKey,
+        state.settings.serverSort,
+        state.settings.serverFilterProtocols,
+        state.settings.serverFilterCountries,
+        state.settings.serverFilterCountryMode,
+    ) {
+        TvServerFilter.apply(state.nodes, latencyKey, state.settings)
+    }
+    val isPinging = pingingNodeIds.isNotEmpty()
+
     Column(modifier.fillMaxSize().padding(SectionInset, SectionInset, SectionInset, SectionBottomInset)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.tv_servers_title), style = MaterialTheme.typography.displayMedium)
                 Spacer(Modifier.height(4.dp))
+                val summary = if (resolved.activeProtocols.isNotEmpty() || resolved.activeCountries.isNotEmpty()) {
+                    stringResource(R.string.tv_servers_filtered_summary, displayedNodes.size, state.nodes.size)
+                } else {
+                    stringResource(R.string.tv_servers_summary, state.nodes.size)
+                }
                 Text(
-                    stringResource(R.string.tv_servers_summary, state.nodes.size),
+                    summary,
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            OutlinedButton(onClick = onMeasure) {
-                Icon(Icons.Rounded.NetworkPing, null)
-                Spacer(Modifier.width(10.dp))
-                Text(stringResource(R.string.tv_measure))
+            if (isPinging) {
+                TvControlChip(
+                    label = stringResource(R.string.tv_measure_stop, pingingNodeIds.size),
+                    selected = true,
+                    onClick = onCancelPing,
+                    leadingContent = {
+                        ShapeSpinner(color = LocalContentColor.current, size = 18.dp)
+                    },
+                    modifier = Modifier.testTag("servers-ping-button"),
+                )
+            } else {
+                TvControlChip(
+                    label = stringResource(R.string.tv_measure),
+                    icon = Icons.Rounded.NetworkPing,
+                    onClick = onMeasure,
+                    modifier = Modifier.testTag("servers-ping-button"),
+                )
             }
         }
-        Spacer(Modifier.height(22.dp))
+
+        if (state.nodes.isNotEmpty()) {
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TvControlChip(
+                    label = stringResource(
+                        R.string.tv_sort_button,
+                        stringResource(state.settings.serverSort.shortLabelRes),
+                    ),
+                    icon = Icons.Rounded.SwapVert,
+                    selected = state.settings.serverSort != ServerSort.Default,
+                    onClick = onCycleSort,
+                    modifier = Modifier.testTag("servers-sort-chip"),
+                )
+                if (protocolFacets.isNotEmpty()) {
+                    val protoCount = resolved.activeProtocols.size
+                    TvControlChip(
+                        label = if (protoCount > 0) {
+                            stringResource(R.string.tv_filter_protocols_count, protoCount)
+                        } else {
+                            stringResource(R.string.tv_filter_protocols)
+                        },
+                        icon = Icons.Rounded.FilterList,
+                        selected = protoCount > 0,
+                        onClick = { showProtocolsDialog = true },
+                        modifier = Modifier.testTag("servers-protocols-chip"),
+                    )
+                }
+                if (countryFacets.isNotEmpty()) {
+                    val countryCount = resolved.activeCountries.size
+                    val exclude = state.settings.serverFilterCountryMode == CountryFilterMode.Exclude
+                    TvControlChip(
+                        label = when {
+                            countryCount == 0 -> stringResource(R.string.tv_filter_countries)
+                            exclude -> stringResource(R.string.tv_filter_countries_exclude_count, countryCount)
+                            else -> stringResource(R.string.tv_filter_countries_include_count, countryCount)
+                        },
+                        icon = Icons.Rounded.Public,
+                        selected = countryCount > 0,
+                        danger = exclude && countryCount > 0,
+                        onClick = { showCountriesDialog = true },
+                        modifier = Modifier.testTag("servers-countries-chip"),
+                    )
+                }
+                if (resolved.hasActiveFilters) {
+                    TvControlChip(
+                        label = stringResource(R.string.tv_filter_reset),
+                        icon = Icons.Rounded.Close,
+                        onClick = onResetFilters,
+                        modifier = Modifier.testTag("servers-reset-chip"),
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
         // The card height is measured out of the space the grid actually got rather than being a
         // number chosen in advance. With a fixed 128 dp the viewport held two rows and a sliver,
         // so a D-pad step down left half a row hanging off the top and half off the bottom, and
         // neither one could be read. Three whole rows means a step scrolls by exactly one.
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val cardHeight = (maxHeight - CardGap * (ServerRows - 1)) / ServerRows
-            // Three whole rows fill the viewport exactly, so a D-pad step scrolls by exactly one
-            // row and the rows stay whole on their own. An earlier version also snapped the top
-            // row flush whenever the scroll settled off a boundary; it fought the scroll that
-            // focus had just performed and every step down landed with a visible bounce. Getting
-            // the height right is the whole fix — correcting it afterwards is not a fix, it is a
-            // second animation arguing with the first.
-            LazyVerticalGrid(
-                // Two columns rather than three. A server's name carries its country, its flag
-                // and whatever the provider tagged it with, and at three columns all of that
-                // ellipsised into "Германия #2 | Torr…" — the part that tells two servers apart
-                // is the part that was being cut off.
-                columns = GridCells.Fixed(2),
-                horizontalArrangement = Arrangement.spacedBy(CardGap),
-                verticalArrangement = Arrangement.spacedBy(CardGap),
-            ) {
-                items(state.nodes, key = { it.id }) { node ->
-                    TvServerCard(
-                        node = node,
-                        latency = state.latencies[node.id],
-                        selected = node.id == state.selectedNode?.id,
-                        active = node.id == activeId,
-                        height = cardHeight,
-                        onClick = { onSelect(node) },
+            if (displayedNodes.isEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (state.nodes.isEmpty()) R.string.tv_servers_empty
+                            else R.string.tv_servers_filter_empty,
+                        ),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (state.nodes.isNotEmpty() && resolved.hasActiveFilters) {
+                        Spacer(Modifier.height(18.dp))
+                        Button(onClick = onResetFilters) {
+                            Text(stringResource(R.string.tv_servers_filter_reset_action))
+                        }
+                    }
+                }
+            } else {
+                val cardHeight = ((maxHeight - CardGap * (ServerRows - 1)) / ServerRows).coerceAtLeast(88.dp)
+                LazyVerticalGrid(
+                    // Two columns rather than three. A server's name carries its country, its flag
+                    // and whatever the provider tagged it with, and at three columns all of that
+                    // ellipsised into "Германия #2 | Torr…" — the part that tells two servers apart
+                    // is the part that was being cut off.
+                    columns = GridCells.Fixed(2),
+                    horizontalArrangement = Arrangement.spacedBy(CardGap),
+                    verticalArrangement = Arrangement.spacedBy(CardGap),
+                ) {
+                    items(displayedNodes, key = { it.id }) { node ->
+                        TvServerCard(
+                            node = node,
+                            latency = state.latencies[node.id],
+                            measuring = node.id in pingingNodeIds,
+                            selected = node.id == state.selectedNode?.id,
+                            active = node.id == activeId,
+                            height = cardHeight,
+                            onClick = { onSelect(node) },
+                        )
+                    }
                 }
             }
         }
+    }
+
+    if (showProtocolsDialog) {
+        TvProtocolFilterDialog(
+            facets = protocolFacets,
+            selectedProtocols = resolved.activeProtocols,
+            onToggleProtocol = onToggleProtocol,
+            onClearProtocols = onClearProtocols,
+            onDismiss = { showProtocolsDialog = false },
+        )
+    }
+
+    if (showCountriesDialog) {
+        TvCountryFilterDialog(
+            facets = countryFacets,
+            selectedCountries = resolved.activeCountries,
+            countryMode = state.settings.serverFilterCountryMode,
+            onToggleCountry = onToggleCountry,
+            onCountryModeChange = onCountryModeChange,
+            onClearCountries = onClearCountries,
+            onDismiss = { showCountriesDialog = false },
+        )
     }
 }
 
@@ -200,6 +376,7 @@ private val CardGap = 16.dp
 private fun TvServerCard(
     node: ProxyNode,
     latency: LatencyResult?,
+    measuring: Boolean,
     selected: Boolean,
     active: Boolean,
     height: Dp,
@@ -236,16 +413,6 @@ private fun TvServerCard(
             Modifier.fillMaxSize().padding(horizontal = 22.dp),
             verticalArrangement = Arrangement.Center,
         ) {
-            // The name gets the whole width and the readings go underneath it. Sharing the line
-            // with the latency left it about half a card, and these names open with four emoji —
-            // a flag, a pad, a bolt, a star — each about as wide as two letters. What survived
-            // was "LTE Ав…": the emoji, and none of the part that tells two servers apart.
-            //
-            // The tick sits with the name and takes no room until there is one to show. A fixed
-            // slot did line every name up, but only one card in a hundred and ten has a tick in
-            // it, so what it really bought was forty dp of nothing down the left of the whole
-            // grid. Here the one chosen server pushes its own name across, and that shift is
-            // itself a mark: it is the only row in the column that does not start flush.
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (selected) {
                     Icon(
@@ -266,7 +433,7 @@ private fun TvServerCard(
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    listOfNotNull(node.protocol.name, stateLabel).joinToString(" · "),
+                    listOfNotNull(node.protocol.label, stateLabel).joinToString(" · "),
                     modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.bodyLarge,
                     color = if (active || selected) semantic.connected
@@ -275,7 +442,11 @@ private fun TvServerCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.width(12.dp))
-                TvLatencyReadout(latency)
+                if (measuring) {
+                    ShapeSpinner(color = MaterialTheme.colorScheme.primary, size = 18.dp)
+                } else {
+                    TvLatencyReadout(latency)
+                }
             }
         }
     }
@@ -427,15 +598,6 @@ private fun TvPairingPanel(
                 }
             }
         }
-        // The code, and nothing underneath it. It used to sit on a focusable rounded card that
-        // did nothing when activated - a stop on the D-pad for no reason - and the white ground
-        // of the code kept its square corners inside that card's round ones, so the two shapes
-        // argued instead of reading as one.
-        //
-        // The rounding stays well inside the quiet zone. At this size a module is about six dp,
-        // the specification's three-module margin is some eighteen, and a 28 dp radius takes
-        // about a module and a half out of the corner at its deepest. Rounding past that is where
-        // stylised codes stop being scannable, and the finder squares are three modules in.
         Box(Modifier.size(300.dp), contentAlignment = Alignment.Center) {
             val invite = (state as? PairingReceiverState.Waiting)?.invite
             if (invite != null) {
@@ -464,16 +626,16 @@ private fun TvSubscriptionRow(
     // target: the only reachable action was the whole row, which refreshed. Now each control is
     // its own stop and the row is just the card they sit on.
     Surface(
-        modifier = Modifier.fillMaxWidth().height(128.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 128.dp),
         shape = RoundedCornerShape(28.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
         Row(
-            Modifier.fillMaxSize().padding(start = 22.dp, top = 16.dp, end = 16.dp, bottom = 16.dp),
+            Modifier.fillMaxWidth().padding(start = 22.dp, top = 16.dp, end = 16.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     subscription.remoteTitle ?: subscription.name,
                     style = MaterialTheme.typography.titleLarge,
@@ -489,7 +651,12 @@ private fun TvSubscriptionRow(
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                subscription.lastError?.let { Text(it, color = MaterialTheme.colorScheme.error, maxLines = 1) }
+                subscription.userInfo?.let { info ->
+                    TvSubscriptionUserInfoBar(info = info)
+                }
+                subscription.lastError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             TvRowAction(onClick = { onEnabled(subscription, !subscription.enabled) }) {
                 Switch(subscription.enabled, onCheckedChange = null)
@@ -503,6 +670,73 @@ private fun TvSubscriptionRow(
             }
             TvRowAction(onClick = { onRemove(subscription) }) {
                 Icon(Icons.Rounded.Delete, stringResource(R.string.tv_delete))
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvSubscriptionUserInfoBar(info: SubscriptionUserInfo) {
+    val used = info.usedBytes
+    val total = info.totalBytes?.takeIf { it > 0 }
+    val fraction = info.usedFraction
+    val daysLeft = daysUntil(info.expiresAtEpochSeconds)
+
+    if (used == null && daysLeft == null) return
+
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (fraction != null) {
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                color = if (fraction >= 0.9f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (used != null) {
+                val quotaLabel = if (total != null) {
+                    stringResource(
+                        SharedR.string.subscriptions_used_of,
+                        tvFormatBytes(used),
+                        tvFormatBytes(total),
+                    )
+                } else {
+                    tvFormatBytes(used)
+                }
+                Text(
+                    text = quotaLabel,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            if (daysLeft != null) {
+                Text(
+                    text = if (daysLeft > 0) {
+                        stringResource(SharedR.string.subscriptions_days_left, daysLeft)
+                    } else {
+                        stringResource(SharedR.string.subscriptions_expired)
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (daysLeft > 3) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                    maxLines = 1,
+                )
             }
         }
     }
@@ -541,6 +775,7 @@ private fun ManualUrlDialog(onDismiss: () -> Unit, onAdd: (String) -> Unit) {
 fun TvSettingsScreen(
     state: TvUiState,
     updates: UpdateState,
+    appsRevision: Long = 0L,
     remoteInvite: RemoteInvite?,
     remotePeers: List<RemotePeer>,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
@@ -557,40 +792,63 @@ fun TvSettingsScreen(
     var editing by rememberSaveable { mutableStateOf<EditableSetting?>(null) }
     var editedValue by rememberSaveable { mutableStateOf("") }
     var showRemote by rememberSaveable { mutableStateOf(false) }
+    var showFailoverPool by rememberSaveable { mutableStateOf(false) }
+    var showSplitTunnel by rememberSaveable { mutableStateOf(false) }
+    var showCustomRules by rememberSaveable { mutableStateOf(false) }
+
+    val settings = state.settings
+    val advanced = settings.settingsMode == SettingsMode.Advanced
+    val splitTunnelSummary = when (settings.splitTunnelMode) {
+        SplitTunnelMode.Off -> stringResource(R.string.tv_split_tunnel_all)
+        SplitTunnelMode.AllowList ->
+            stringResource(R.string.tv_split_tunnel_allow_count, settings.splitTunnelPackages.size)
+        SplitTunnelMode.BlockList ->
+            stringResource(R.string.tv_split_tunnel_block_count, settings.splitTunnelPackages.size)
+    }
+
     Column(modifier.fillMaxSize().padding(SectionInset, SectionInset, SectionInset, SectionBottomInset)) {
         Text(stringResource(R.string.tv_settings_title), style = MaterialTheme.typography.displayMedium)
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(18.dp))
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
             contentPadding = PaddingValues(bottom = SectionInset),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Eighteen tiles in one undifferentiated grid is a list to read rather than a screen
-            // to scan. The headings cost one row each and turn it into four short lists, which is
-            // what somebody looking for "block ads" is actually navigating.
+            item(key = "settings-mode", span = { GridItemSpan(maxLineSpan) }) {
+                TvSettingsModeCard(
+                    mode = settings.settingsMode,
+                    onSelect = { chosen -> onUpdateSettings { it.copy(settingsMode = chosen) } },
+                )
+            }
+
             sectionHeader(R.string.tv_section_appearance)
             item {
-                CycleSetting(stringResource(R.string.tv_visualizer), visualizerName(state.settings.visualizer)) {
+                CycleSetting(stringResource(R.string.tv_visualizer), visualizerName(settings.visualizer)) {
                     onUpdateSettings {
                         it.copy(visualizer = if (it.visualizer == Visualizer.Planet) Visualizer.Waves else Visualizer.Planet)
                     }
                 }
             }
             item {
-                CycleSetting(stringResource(R.string.tv_theme), stringResource(state.settings.themeMode.labelRes)) {
+                CycleSetting(stringResource(R.string.tv_theme), stringResource(settings.themeMode.labelRes)) {
                     onUpdateSettings { it.copy(themeMode = it.themeMode.next()) }
                 }
             }
             item {
-                CycleSetting(stringResource(R.string.tv_language), stringResource(state.settings.language.labelRes)) {
+                ToggleSetting(stringResource(R.string.tv_amoled), settings.amoled) {
+                    onUpdateSettings { s -> s.copy(amoled = !s.amoled) }
+                }
+            }
+            item {
+                CycleSetting(stringResource(R.string.tv_language), stringResource(settings.language.labelRes)) {
                     onUpdateSettings { it.copy(language = it.language.next()) }
                 }
             }
             item(span = { GridItemSpan(maxLineSpan) }) {
                 TvPaletteRow(
-                    selected = state.settings.palette,
-                    dark = when (state.settings.themeMode) {
+                    selected = settings.palette,
+                    dark = when (settings.themeMode) {
                         ThemeMode.System -> isSystemInDarkTheme()
                         ThemeMode.Dark -> true
                         ThemeMode.Light -> false
@@ -601,28 +859,108 @@ fun TvSettingsScreen(
 
             sectionHeader(R.string.tv_section_behaviour)
             item {
-                ToggleSetting(stringResource(R.string.tv_auto_connect), state.settings.autoConnectOnBoot) {
+                ToggleSetting(stringResource(R.string.tv_auto_connect), settings.autoConnectOnBoot) {
                     onUpdateSettings { s -> s.copy(autoConnectOnBoot = !s.autoConnectOnBoot) }
                 }
             }
             item {
-                ToggleSetting(stringResource(R.string.tv_auto_fastest), state.settings.autoSelectFastest) {
+                ToggleSetting(stringResource(R.string.tv_auto_fastest), settings.autoSelectFastest) {
                     onUpdateSettings { s -> s.copy(autoSelectFastest = !s.autoSelectFastest) }
                 }
             }
-            item {
-                ToggleSetting(stringResource(R.string.tv_auto_subscriptions), state.settings.subscriptionAutoUpdate) {
-                    onUpdateSettings { s -> s.copy(subscriptionAutoUpdate = !s.subscriptionAutoUpdate) }
+            if (!advanced) {
+                item {
+                    ToggleSetting(stringResource(R.string.tv_auto_failover), settings.autoFailover) {
+                        onUpdateSettings { s -> s.copy(autoFailover = !s.autoFailover) }
+                    }
                 }
             }
             item {
-                CycleSetting(
-                    stringResource(R.string.tv_subscription_interval),
-                    updateIntervalLabel(state.settings.subscriptionUpdateMinutes),
-                ) {
-                    onUpdateSettings { s ->
-                        s.copy(subscriptionUpdateMinutes = s.subscriptionUpdateMinutes.nextUpdateInterval())
+                ToggleSetting(stringResource(R.string.tv_auto_subscriptions), settings.subscriptionAutoUpdate) {
+                    onUpdateSettings { s -> s.copy(subscriptionAutoUpdate = !s.subscriptionAutoUpdate) }
+                }
+            }
+            if (advanced) {
+                item {
+                    ToggleSetting(
+                        stringResource(R.string.tv_subscription_on_start),
+                        settings.subscriptionUpdateOnStart,
+                    ) {
+                        onUpdateSettings { s -> s.copy(subscriptionUpdateOnStart = !s.subscriptionUpdateOnStart) }
                     }
+                }
+                item {
+                    CycleSetting(
+                        stringResource(R.string.tv_subscription_interval),
+                        updateIntervalLabel(settings.subscriptionUpdateMinutes),
+                    ) {
+                        onUpdateSettings { s ->
+                            s.copy(subscriptionUpdateMinutes = s.subscriptionUpdateMinutes.nextUpdateInterval())
+                        }
+                    }
+                }
+            }
+
+            if (advanced) {
+                sectionHeader(R.string.tv_section_failover)
+                item {
+                    ToggleSetting(stringResource(R.string.tv_auto_failover), settings.autoFailover) {
+                        onUpdateSettings { s -> s.copy(autoFailover = !s.autoFailover) }
+                    }
+                }
+                item {
+                    ToggleSetting(stringResource(R.string.tv_return_home), settings.returnHome) {
+                        onUpdateSettings { s -> s.copy(returnHome = !s.returnHome) }
+                    }
+                }
+                item {
+                    ValueSetting(
+                        title = stringResource(R.string.tv_failover_pool),
+                        value = if (settings.failoverNodeIds.isEmpty()) {
+                            stringResource(R.string.tv_failover_pool_auto)
+                        } else {
+                            stringResource(R.string.tv_failover_pool_selected, settings.failoverNodeIds.size)
+                        },
+                    ) { showFailoverPool = true }
+                }
+
+                sectionHeader(R.string.tv_section_apps_rules)
+                item {
+                    CycleSetting(
+                        title = stringResource(R.string.tv_split_tunnel_mode),
+                        value = stringResource(settings.splitTunnelMode.labelRes),
+                    ) {
+                        onUpdateSettings { s -> s.copy(splitTunnelMode = s.splitTunnelMode.next()) }
+                    }
+                }
+                item {
+                    ValueSetting(
+                        title = stringResource(R.string.tv_split_tunnel_apps),
+                        value = splitTunnelSummary,
+                    ) { showSplitTunnel = true }
+                }
+                item {
+                    ValueSetting(
+                        title = stringResource(R.string.tv_custom_rules),
+                        value = if (settings.customRules.isEmpty) {
+                            stringResource(R.string.tv_custom_rules_none)
+                        } else {
+                            stringResource(
+                                R.string.tv_custom_rules_summary,
+                                settings.customRules.direct.size,
+                                settings.customRules.proxy.size,
+                                settings.customRules.block.size,
+                            )
+                        },
+                    ) { showCustomRules = true }
+                }
+            } else {
+                sectionHeader(R.string.tv_section_apps_rules)
+                item {
+                    ValueSetting(
+                        title = stringResource(R.string.tv_split_tunnel),
+                        value = splitTunnelSummary,
+                    ) { showSplitTunnel = true }
                 }
             }
 
@@ -635,103 +973,149 @@ fun TvSettingsScreen(
                 ) { showRemote = true }
             }
 
-            sectionHeader(R.string.tv_section_network)
-            item {
-                CycleSetting(stringResource(R.string.tv_routing), stringResource(state.settings.routingMode.labelRes)) {
-                    onUpdateSettings { it.copy(routingMode = it.routingMode.next()) }
+            if (advanced) {
+                sectionHeader(R.string.tv_section_network)
+                item {
+                    CycleSetting(stringResource(R.string.tv_routing), stringResource(settings.routingMode.labelRes)) {
+                        onUpdateSettings { it.copy(routingMode = it.routingMode.next()) }
+                    }
                 }
-            }
-            item {
-                ToggleSetting(stringResource(R.string.tv_provider_routing), state.settings.providerRouting) {
-                    onUpdateSettings { s -> s.copy(providerRouting = !s.providerRouting) }
+                item {
+                    ToggleSetting(stringResource(R.string.tv_provider_routing), settings.providerRouting) {
+                        onUpdateSettings { s -> s.copy(providerRouting = !s.providerRouting) }
+                    }
                 }
-            }
-            item {
-                ToggleSetting(stringResource(R.string.tv_bypass_lan), state.settings.bypassLan) {
-                    onUpdateSettings { s -> s.copy(bypassLan = !s.bypassLan) }
+                item {
+                    ToggleSetting(stringResource(R.string.tv_bypass_lan), settings.bypassLan) {
+                        onUpdateSettings { s -> s.copy(bypassLan = !s.bypassLan) }
+                    }
                 }
-            }
-            item {
-                ToggleSetting(stringResource(R.string.tv_block_ads), state.settings.blockAds) {
-                    onUpdateSettings { s -> s.copy(blockAds = !s.blockAds) }
+                item {
+                    ToggleSetting(stringResource(R.string.tv_block_ads), settings.blockAds) {
+                        onUpdateSettings { s -> s.copy(blockAds = !s.blockAds) }
+                    }
                 }
-            }
-            item {
-                ToggleSetting(stringResource(R.string.tv_block_quic), state.settings.blockQuic) {
-                    onUpdateSettings { s -> s.copy(blockQuic = !s.blockQuic) }
+                item {
+                    ToggleSetting(stringResource(R.string.tv_block_quic), settings.blockQuic) {
+                        onUpdateSettings { s -> s.copy(blockQuic = !s.blockQuic) }
+                    }
                 }
-            }
-            item {
-                ToggleSetting(stringResource(R.string.tv_ipv6), state.settings.enableIpv6) {
-                    onUpdateSettings { s -> s.copy(enableIpv6 = !s.enableIpv6) }
+                item {
+                    ToggleSetting(stringResource(R.string.tv_ipv6), settings.enableIpv6) {
+                        onUpdateSettings { s -> s.copy(enableIpv6 = !s.enableIpv6) }
+                    }
                 }
-            }
-            item {
-                ToggleSetting(stringResource(R.string.tv_hijack_dns), state.settings.hijackDns) {
-                    onUpdateSettings { s -> s.copy(hijackDns = !s.hijackDns) }
+                item {
+                    ToggleSetting(stringResource(R.string.tv_hijack_dns), settings.hijackDns) {
+                        onUpdateSettings { s -> s.copy(hijackDns = !s.hijackDns) }
+                    }
                 }
-            }
-            item {
-                ToggleSetting(stringResource(R.string.tv_dns_fallback), state.settings.dnsFallback) {
-                    onUpdateSettings { s -> s.copy(dnsFallback = !s.dnsFallback) }
+                item {
+                    ToggleSetting(stringResource(R.string.tv_dns_fallback), settings.dnsFallback) {
+                        onUpdateSettings { s -> s.copy(dnsFallback = !s.dnsFallback) }
+                    }
                 }
-            }
-            item {
-                ValueSetting(stringResource(R.string.tv_remote_dns), state.settings.remoteDns) {
-                    editing = EditableSetting.RemoteDns; editedValue = state.settings.remoteDns
+                item {
+                    ToggleSetting(stringResource(R.string.tv_resolve_doh), settings.resolveServerAddress) {
+                        onUpdateSettings { s -> s.copy(resolveServerAddress = !s.resolveServerAddress) }
+                    }
                 }
-            }
-            item {
-                ValueSetting(stringResource(R.string.tv_direct_dns), state.settings.directDns) {
-                    editing = EditableSetting.DirectDns; editedValue = state.settings.directDns
+                if (settings.resolveServerAddress) {
+                    item {
+                        ValueSetting(stringResource(R.string.tv_resolve_doh_url), settings.resolveDohUrl) {
+                            editing = EditableSetting.ResolveDohUrl
+                            editedValue = settings.resolveDohUrl
+                        }
+                    }
                 }
-            }
-            item {
-                ValueSetting(stringResource(R.string.tv_mtu), state.settings.mtu.toString()) {
-                    editing = EditableSetting.Mtu; editedValue = state.settings.mtu.toString()
+                item {
+                    ValueSetting(stringResource(R.string.tv_remote_dns), settings.remoteDns) {
+                        editing = EditableSetting.RemoteDns
+                        editedValue = settings.remoteDns
+                    }
                 }
-            }
-            item {
-                CycleSetting(
-                    stringResource(R.string.tv_tls_fingerprint),
-                    stringResource(state.settings.tlsFingerprint.labelRes),
-                ) {
-                    onUpdateSettings { it.copy(tlsFingerprint = it.tlsFingerprint.next()) }
+                item {
+                    ValueSetting(stringResource(R.string.tv_direct_dns), settings.directDns) {
+                        editing = EditableSetting.DirectDns
+                        editedValue = settings.directDns
+                    }
                 }
-            }
-            item {
-                CycleSetting(
-                    stringResource(R.string.tv_fragment_mode),
-                    stringResource(state.settings.fragmentMode.labelRes),
-                ) {
-                    onUpdateSettings { it.copy(fragmentMode = it.fragmentMode.next()) }
+                item {
+                    ValueSetting(stringResource(R.string.tv_mtu), settings.mtu.toString()) {
+                        editing = EditableSetting.Mtu
+                        editedValue = settings.mtu.toString()
+                    }
                 }
-            }
-            if (state.settings.fragmentMode != FragmentMode.Off) {
                 item {
                     CycleSetting(
-                        stringResource(R.string.tv_fragment_scope),
-                        stringResource(state.settings.fragmentScope.labelRes),
+                        stringResource(R.string.tv_tls_fingerprint),
+                        stringResource(settings.tlsFingerprint.labelRes),
                     ) {
-                        onUpdateSettings { it.copy(fragmentScope = it.fragmentScope.next()) }
+                        onUpdateSettings { it.copy(tlsFingerprint = it.tlsFingerprint.next()) }
                     }
                 }
                 item {
-                    ValueSetting(stringResource(R.string.tv_fragment_length), state.settings.fragmentLength) {
-                        editing = EditableSetting.FragmentLength; editedValue = state.settings.fragmentLength
+                    CycleSetting(
+                        stringResource(R.string.tv_fragment_mode),
+                        stringResource(settings.fragmentMode.labelRes),
+                    ) {
+                        onUpdateSettings { it.copy(fragmentMode = it.fragmentMode.next()) }
+                    }
+                }
+                if (settings.fragmentMode != FragmentMode.Off) {
+                    item {
+                        CycleSetting(
+                            stringResource(R.string.tv_fragment_scope),
+                            stringResource(settings.fragmentScope.labelRes),
+                        ) {
+                            onUpdateSettings { it.copy(fragmentScope = it.fragmentScope.next()) }
+                        }
+                    }
+                    item {
+                        ValueSetting(stringResource(R.string.tv_fragment_length), settings.fragmentLength) {
+                            editing = EditableSetting.FragmentLength
+                            editedValue = settings.fragmentLength
+                        }
+                    }
+                    item {
+                        ValueSetting(stringResource(R.string.tv_fragment_interval), settings.fragmentInterval) {
+                            editing = EditableSetting.FragmentInterval
+                            editedValue = settings.fragmentInterval
+                        }
+                    }
+                    item {
+                        ValueSetting(
+                            stringResource(R.string.tv_fragment_max_split),
+                            settings.fragmentMaxChunks.ifBlank { stringResource(R.string.tv_fragment_max_split_unlimited) },
+                        ) {
+                            editing = EditableSetting.FragmentMaxChunks
+                            editedValue = settings.fragmentMaxChunks
+                        }
+                    }
+                }
+
+                sectionHeader(R.string.tv_section_probe)
+                item {
+                    CycleSetting(
+                        stringResource(R.string.tv_ping_mode),
+                        stringResource(settings.pingMode.labelRes),
+                    ) {
+                        onUpdateSettings { it.copy(pingMode = it.pingMode.next()) }
                     }
                 }
                 item {
-                    ValueSetting(stringResource(R.string.tv_fragment_interval), state.settings.fragmentInterval) {
-                        editing = EditableSetting.FragmentInterval; editedValue = state.settings.fragmentInterval
+                    ValueSetting(stringResource(R.string.tv_probe_url), settings.probeUrl) {
+                        editing = EditableSetting.ProbeUrl
+                        editedValue = settings.probeUrl
                     }
                 }
                 item {
                     ValueSetting(
-                        stringResource(R.string.tv_fragment_max_split),
-                        state.settings.fragmentMaxChunks.ifBlank { stringResource(R.string.tv_fragment_max_split_unlimited) },
+                        stringResource(R.string.tv_probe_timeout),
+                        stringResource(R.string.tv_probe_timeout_value, settings.probeTimeoutMillis),
                     ) {
-                        editing = EditableSetting.FragmentMaxChunks; editedValue = state.settings.fragmentMaxChunks
+                        editing = EditableSetting.ProbeTimeout
+                        editedValue = settings.probeTimeoutMillis.toString()
                     }
                 }
             }
@@ -746,8 +1130,17 @@ fun TvSettingsScreen(
                     onDismiss = onDismissUpdate,
                 )
             }
+
+            if (!advanced) {
+                item(key = "simple-open-advanced", span = { GridItemSpan(maxLineSpan) }) {
+                    TvOpenAdvancedCard(
+                        onClick = { onUpdateSettings { it.copy(settingsMode = SettingsMode.Advanced) } },
+                    )
+                }
+            }
         }
     }
+
     if (showRemote) {
         TvRemoteDialog(
             invite = remoteInvite,
@@ -757,81 +1150,190 @@ fun TvSettingsScreen(
             onClose = { showRemote = false; onStopRemotePairing() },
         )
     }
+
+    if (showFailoverPool) {
+        TvFailoverPoolDialog(
+            nodes = state.nodes,
+            latencies = state.latencies,
+            selectedIds = settings.failoverNodeIds,
+            onToggleNode = { nodeId ->
+                onUpdateSettings { current ->
+                    val updated = if (nodeId in current.failoverNodeIds) {
+                        current.failoverNodeIds - nodeId
+                    } else {
+                        current.failoverNodeIds + nodeId
+                    }
+                    current.copy(failoverNodeIds = updated)
+                }
+            },
+            onClear = { onUpdateSettings { it.copy(failoverNodeIds = emptySet()) } },
+            onDismiss = { showFailoverPool = false },
+        )
+    }
+
+    if (showSplitTunnel) {
+        TvSplitTunnelDialog(
+            settings = settings,
+            appsRevision = appsRevision,
+            onModeChange = { mode -> onUpdateSettings { it.copy(splitTunnelMode = mode) } },
+            onTogglePackage = { pkg ->
+                onUpdateSettings { current ->
+                    val updated = if (pkg in current.splitTunnelPackages) {
+                        current.splitTunnelPackages - pkg
+                    } else {
+                        current.splitTunnelPackages + pkg
+                    }
+                    current.copy(splitTunnelPackages = updated)
+                }
+            },
+            onClearPackages = { onUpdateSettings { it.copy(splitTunnelPackages = emptySet()) } },
+            onDismiss = { showSplitTunnel = false },
+        )
+    }
+
+    if (showCustomRules) {
+        TvCustomRulesDialog(
+            rules = settings.customRules,
+            onClearAll = { onUpdateSettings { it.copy(customRules = CustomRules()) } },
+            onDismiss = { showCustomRules = false },
+        )
+    }
+
     editing?.let { field ->
-        AlertDialog(
-            onDismissRequest = { editing = null },
-            title = {
-                Text(
-                    stringResource(
-                        when (field) {
-                            EditableSetting.RemoteDns -> R.string.tv_remote_dns
-                            EditableSetting.DirectDns -> R.string.tv_direct_dns
-                            EditableSetting.Mtu -> R.string.tv_mtu
-                            EditableSetting.FragmentLength -> R.string.tv_fragment_length
-                            EditableSetting.FragmentInterval -> R.string.tv_fragment_interval
-                            EditableSetting.FragmentMaxChunks -> R.string.tv_fragment_max_split
-                        },
-                    ),
-                )
-            },
-            text = {
-                OutlinedTextField(
-                    value = editedValue,
-                    onValueChange = { editedValue = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        when (field) {
-                            EditableSetting.RemoteDns -> if (editedValue.isNotBlank()) {
-                                onUpdateSettings { it.copy(remoteDns = editedValue.trim()) }
-                            }
-                            EditableSetting.DirectDns -> if (editedValue.isNotBlank()) {
-                                onUpdateSettings { it.copy(directDns = editedValue.trim()) }
-                            }
-                            EditableSetting.Mtu -> editedValue.toIntOrNull()?.takeIf { it in 576..9_000 }?.let { mtu ->
-                                onUpdateSettings { it.copy(mtu = mtu) }
-                            }
-                            EditableSetting.FragmentLength -> AppSettings.normalizeRange(
-                                editedValue,
-                                AppSettings.MIN_FRAGMENT_LENGTH,
-                                AppSettings.MAX_FRAGMENT_LENGTH,
-                            )?.let { length ->
-                                onUpdateSettings { it.copy(fragmentLength = length) }
-                            }
-                            EditableSetting.FragmentInterval -> AppSettings.normalizeRange(
-                                editedValue,
-                                AppSettings.MIN_FRAGMENT_INTERVAL,
-                                AppSettings.MAX_FRAGMENT_INTERVAL,
-                            )?.let { interval ->
-                                onUpdateSettings { it.copy(fragmentInterval = interval) }
-                            }
-                            EditableSetting.FragmentMaxChunks -> {
-                                val normalized = if (editedValue.isBlank()) {
-                                    ""
-                                } else {
-                                    AppSettings.normalizeRange(
-                                        editedValue,
-                                        AppSettings.MIN_FRAGMENT_MAX_CHUNKS,
-                                        AppSettings.MAX_FRAGMENT_MAX_CHUNKS,
-                                    )
-                                }
-                                normalized?.let { maxChunks ->
-                                    onUpdateSettings { it.copy(fragmentMaxChunks = maxChunks) }
-                                }
-                            }
+        TvEditSettingDialog(
+            field = field,
+            value = editedValue,
+            onValueChange = { editedValue = it },
+            onDismiss = { editing = null },
+            onConfirm = { raw ->
+                when (field) {
+                    EditableSetting.RemoteDns -> if (TvSettingsValidation.isValidDns(raw)) {
+                        onUpdateSettings { it.copy(remoteDns = raw.trim()) }
+                    }
+                    EditableSetting.DirectDns -> if (TvSettingsValidation.isValidDns(raw)) {
+                        onUpdateSettings { it.copy(directDns = raw.trim()) }
+                    }
+                    EditableSetting.Mtu -> TvSettingsValidation.parseMtu(raw)?.let { mtu ->
+                        onUpdateSettings { it.copy(mtu = mtu) }
+                    }
+                    EditableSetting.ResolveDohUrl -> if (TvSettingsValidation.isValidDohUrl(raw)) {
+                        onUpdateSettings { it.copy(resolveDohUrl = raw.trim()) }
+                    }
+                    EditableSetting.ProbeUrl -> if (TvSettingsValidation.isValidProbeUrl(raw)) {
+                        onUpdateSettings { it.copy(probeUrl = raw.trim()) }
+                    }
+                    EditableSetting.ProbeTimeout -> TvSettingsValidation.parseProbeTimeoutMillis(raw)?.let { ms ->
+                        onUpdateSettings { it.copy(probeTimeoutMillis = ms) }
+                    }
+                    EditableSetting.FragmentLength -> AppSettings.normalizeRange(
+                        raw,
+                        AppSettings.MIN_FRAGMENT_LENGTH,
+                        AppSettings.MAX_FRAGMENT_LENGTH,
+                    )?.let { length ->
+                        onUpdateSettings { it.copy(fragmentLength = length) }
+                    }
+                    EditableSetting.FragmentInterval -> AppSettings.normalizeRange(
+                        raw,
+                        AppSettings.MIN_FRAGMENT_INTERVAL,
+                        AppSettings.MAX_FRAGMENT_INTERVAL,
+                    )?.let { interval ->
+                        onUpdateSettings { it.copy(fragmentInterval = interval) }
+                    }
+                    EditableSetting.FragmentMaxChunks -> {
+                        val normalized = if (raw.isBlank()) {
+                            ""
+                        } else {
+                            AppSettings.normalizeRange(
+                                raw,
+                                AppSettings.MIN_FRAGMENT_MAX_CHUNKS,
+                                AppSettings.MAX_FRAGMENT_MAX_CHUNKS,
+                            )
                         }
-                        editing = null
-                    },
-                ) { Text(stringResource(R.string.tv_save)) }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { editing = null }) { Text(stringResource(R.string.tv_cancel)) }
+                        normalized?.let { maxChunks ->
+                            onUpdateSettings { it.copy(fragmentMaxChunks = maxChunks) }
+                        }
+                    }
+                }
+                editing = null
             },
         )
+    }
+}
+
+@Composable
+private fun TvSettingsModeCard(
+    mode: SettingsMode,
+    onSelect: (SettingsMode) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SettingsMode.entries.forEach { entry ->
+                    TvControlChip(
+                        label = stringResource(entry.labelRes),
+                        icon = if (entry == SettingsMode.Simple) Icons.Rounded.Spa else Icons.Rounded.Tune,
+                        selected = mode == entry,
+                        onClick = { onSelect(entry) },
+                        modifier = Modifier.weight(1f).testTag("settings-mode-${entry.name.lowercase()}"),
+                    )
+                }
+            }
+            Text(
+                text = stringResource(
+                    if (mode == SettingsMode.Simple) R.string.tv_settings_mode_simple_desc
+                    else R.string.tv_settings_mode_advanced_desc,
+                ),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvOpenAdvancedCard(onClick: () -> Unit) {
+    TvFocusedSurface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().height(98.dp).testTag("open-advanced-settings"),
+        shape = RoundedCornerShape(28.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Tune,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(30.dp),
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.tv_settings_simple_more_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(R.string.tv_settings_simple_more_subtitle),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
@@ -931,10 +1433,6 @@ private fun TvRemoteDialog(
                 horizontalArrangement = Arrangement.spacedBy(44.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Full height with a flexible gap before the buttons, so they are pinned to the
-                // bottom and always get the height they ask for. Laid out as a plain stack, the
-                // column ran out of room and squeezed its last child to nothing: the two buttons
-                // rendered as empty capsules with their labels crushed out of existence.
                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Text(
                         stringResource(R.string.tv_remote_title),
@@ -952,8 +1450,6 @@ private fun TvRemoteDialog(
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
-                    // The phones already trusted, each with the way to stop trusting it. Kept
-                    // short: a set with a queue of remotes is not a thing that happens.
                     peers.take(2).forEach { peer ->
                         Row(
                             Modifier.fillMaxWidth(),
@@ -991,8 +1487,6 @@ private fun TvRemoteDialog(
                         }
                     }
                 }
-                // Same rounding as the subscription code, and for the same reason: it stays well
-                // inside the quiet zone, so the corners soften without the code ceasing to scan.
                 Box(Modifier.size(320.dp), contentAlignment = Alignment.Center) {
                     if (invite != null) {
                         QrCode(invite.encode(), Modifier.fillMaxSize().clip(RoundedCornerShape(28.dp)))
@@ -1027,16 +1521,6 @@ private fun updateIntervalLabel(minutes: Int): String = when {
 
 /**
  * Updating the television, with the same six states the phone has.
- *
- * It was one tile that changed its own label and cycled: press to check, press to download, press
- * to install. Every state fitted in three words because there was room for three words, so the
- * version was never shown, release notes were never shown, a download reported no progress at all,
- * and a failure said "check for update" again — the one wording that guarantees somebody presses
- * it a second time and watches it fail identically. On a set nobody reaches for the phone to find
- * out what the television is doing.
- *
- * Across both columns, because what has to be read here is a paragraph rather than a value. Two
- * D-pad stops at most: the action, and "later" where there is something to put off.
  */
 @Composable
 private fun TvUpdatePanel(
@@ -1076,7 +1560,6 @@ private fun TvUpdatePanel(
                     color = if (state is UpdateState.Failed) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.onSurface,
                 )
-                // What the button has no room for: the notes, the reason, the megabytes.
                 when (state) {
                     is UpdateState.Available -> if (state.release.notes.isNotBlank()) Text(
                         state.release.notes,
@@ -1095,8 +1578,6 @@ private fun TvUpdatePanel(
                     )
 
                     is UpdateState.Downloading -> {
-                        // Indeterminate when the size is unknown: a bar parked at zero because
-                        // there is nothing to divide by reads as a download that has stalled.
                         if (state.total > 0) {
                             LinearProgressIndicator(
                                 progress = { (state.downloaded.toFloat() / state.total).coerceIn(0f, 1f) },
@@ -1120,12 +1601,6 @@ private fun TvUpdatePanel(
                 }
             }
 
-            // Across the whole panel rather than in a column beside the text, and the reason is
-            // the D-pad. A focus search downwards prefers a candidate that overlaps the current
-            // one horizontally, and a button parked over the right-hand column overlaps nothing in
-            // the left one: from "Direct DNS" the search found nothing below and gave up, so the
-            // button could be pressed with a mouse and never with a remote. Full width overlaps
-            // both columns and cannot be arrived at from only one of them.
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 TvFocusedSurface(
                     onClick = {
@@ -1178,8 +1653,6 @@ private fun TvUpdatePanel(
                         )
                     }
                 }
-                // Only where there is something to put off. "Later" under a check button would be
-                // an instruction to do nothing.
                 if (state is UpdateState.Available) {
                     TvFocusedSurface(
                         onClick = onDismiss,
@@ -1271,16 +1744,10 @@ private fun visualizerName(value: Visualizer): String = stringResource(
 private fun ThemeMode.next(): ThemeMode = ThemeMode.entries[(ordinal + 1) % ThemeMode.entries.size]
 private fun AppLanguage.next(): AppLanguage = AppLanguage.entries[(ordinal + 1) % AppLanguage.entries.size]
 private fun RoutingMode.next(): RoutingMode = RoutingMode.entries[(ordinal + 1) % RoutingMode.entries.size]
+private fun SplitTunnelMode.next(): SplitTunnelMode =
+    SplitTunnelMode.entries[(ordinal + 1) % SplitTunnelMode.entries.size]
+private fun PingMode.next(): PingMode = PingMode.entries[(ordinal + 1) % PingMode.entries.size]
 private fun TlsFingerprintOverride.next(): TlsFingerprintOverride =
     TlsFingerprintOverride.entries[(ordinal + 1) % TlsFingerprintOverride.entries.size]
 private fun FragmentMode.next(): FragmentMode = FragmentMode.entries[(ordinal + 1) % FragmentMode.entries.size]
 private fun FragmentScope.next(): FragmentScope = FragmentScope.entries[(ordinal + 1) % FragmentScope.entries.size]
-
-private enum class EditableSetting {
-    RemoteDns,
-    DirectDns,
-    Mtu,
-    FragmentLength,
-    FragmentInterval,
-    FragmentMaxChunks,
-}

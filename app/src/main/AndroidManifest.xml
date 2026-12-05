@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -12,8 +11,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Short bounded partial wake lock while rebuilding the core on wake/handover so CPU cannot suspend mid-restart. -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!--
       Doze does not spare a VpnService. The state machine in DeviceIdleController weighs the
@@ -42,24 +39,6 @@
       finding the release page in a browser.
     -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-
-    <!--
-      Split tunnelling has to list the apps that can originate traffic, and on Android 11+ that
-      needs visibility of them.
-
-      This stays a blanket permission rather than a <queries> element because there is no query
-      form that expresses "every app holding INTERNET": <queries> takes <package>, <intent> and
-      <provider>, and nothing else. Narrowing it to <intent> with the LAUNCHER category would drop
-      every app without a launcher icon out of the list, which is exactly the kind of background
-      sync client somebody wants to route around the tunnel.
-
-      The cost is a Google Play submission would need a written justification for it. The app is
-      distributed from GitHub releases, so that cost is currently zero — but it is the one thing
-      here that would have to be argued if that ever changed.
-    -->
-    <uses-permission
-        android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
 
     <!-- Reading a server's QR code. Optional: the phone stays usable without a camera. -->
     <uses-permission android:name="android.permission.CAMERA" />

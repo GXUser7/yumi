@@ -299,20 +299,30 @@ fun RemoteScreen(
                     contentPadding = tabContentPadding,
                 )
 
-                RemoteTab.Settings -> RemoteSettingsTab(
-                    state = state,
-                    darkTheme = darkTheme,
-                    showRecommendedBadges = showRecommendedBadges,
-                    onBack = onBack,
-                    onReconnect = onReconnect,
-                    onOpenRename = { renameTarget = state.active },
-                    onOpenForget = { forgetTarget = state.active },
-                    onPatchSettings = { patch ->
-                        onUpdateSettings(patch)
-                        onNotifyMessage(R.string.remote_settings_updated)
-                    },
-                    contentPadding = tabContentPadding,
-                )
+                RemoteTab.Settings -> {
+                    val activeNodes = remember(activeSnapshot?.nodes, state.nodes) {
+                        activeSnapshot?.nodes ?: state.nodes
+                    }
+                    val activeApps = remember(activeSnapshot?.apps, state.apps) {
+                        activeSnapshot?.apps ?: state.apps
+                    }
+                    RemoteSettingsTab(
+                        state = state,
+                        nodes = activeNodes,
+                        apps = activeApps,
+                        darkTheme = darkTheme,
+                        showRecommendedBadges = showRecommendedBadges,
+                        onBack = onBack,
+                        onReconnect = onReconnect,
+                        onOpenRename = { renameTarget = state.active },
+                        onOpenForget = { forgetTarget = state.active },
+                        onPatchSettings = { patch ->
+                            onUpdateSettings(patch)
+                            onNotifyMessage(R.string.remote_settings_updated)
+                        },
+                        contentPadding = tabContentPadding,
+                    )
+                }
             }
         }
     }

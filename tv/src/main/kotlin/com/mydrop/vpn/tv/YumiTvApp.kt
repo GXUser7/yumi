@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -63,6 +64,7 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -79,9 +81,10 @@ import com.mydrop.vpn.ui.theme.LocalSemanticColors
 import com.mydrop.vpn.ui.theme.MonoStyle
 import com.mydrop.vpn.ui.theme.monoAnnotated
 
-enum class TvDestination(@StringRes val label: Int, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
+enum class TvDestination(@param:StringRes val label: Int, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
     Connect(R.string.tv_nav_connect, Icons.Rounded.Shield),
     Servers(R.string.tv_nav_servers, Icons.Rounded.Dns),
+    Speed(R.string.tv_nav_speed, Icons.Rounded.Speed),
     Subscriptions(R.string.tv_nav_subscriptions, Icons.Rounded.Cloud),
     Settings(R.string.tv_nav_settings, Icons.Rounded.Settings),
 }
@@ -92,6 +95,9 @@ fun YumiTvApp(viewModel: TvViewModel) {
     val pairing by viewModel.pairing.collectAsStateWithLifecycle()
     val updates by viewModel.updates.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
+    val pingingNodeIds by viewModel.pingingNodeIds.collectAsStateWithLifecycle()
+    val speedTest by viewModel.speedTest.collectAsStateWithLifecycle()
+    val installedAppsChanges by viewModel.installedAppsChanges.collectAsStateWithLifecycle()
     val remoteInvite by viewModel.remoteInvite.collectAsStateWithLifecycle()
     val remotePeers by viewModel.remotePeers.collectAsStateWithLifecycle()
     var destination by rememberSaveable {
@@ -151,8 +157,24 @@ fun YumiTvApp(viewModel: TvViewModel) {
                     )
                     TvDestination.Servers -> TvServersScreen(
                         state = state,
+                        pingingNodeIds = pingingNodeIds,
                         onSelect = viewModel::selectNode,
                         onMeasure = viewModel::pingAll,
+                        onCancelPing = viewModel::cancelPing,
+                        onCycleSort = viewModel::cycleServerSort,
+                        onToggleProtocol = viewModel::toggleServerProtocol,
+                        onClearProtocols = viewModel::clearServerProtocols,
+                        onToggleCountry = viewModel::toggleServerCountry,
+                        onCountryModeChange = viewModel::setServerCountryMode,
+                        onClearCountries = viewModel::clearServerCountries,
+                        onResetFilters = viewModel::resetServerFilters,
+                    )
+                    TvDestination.Speed -> TvSpeedScreen(
+                        uiState = state,
+                        speedState = speedTest,
+                        onStart = viewModel::startSpeedTest,
+                        onStop = viewModel::stopSpeedTest,
+                        onReset = viewModel::resetSpeedTest,
                     )
                     TvDestination.Subscriptions -> TvSubscriptionsScreen(
                         state = state,
@@ -168,6 +190,7 @@ fun YumiTvApp(viewModel: TvViewModel) {
                     TvDestination.Settings -> TvSettingsScreen(
                         state = state,
                         updates = updates,
+                        appsRevision = installedAppsChanges,
                         remoteInvite = remoteInvite,
                         remotePeers = remotePeers,
                         onUpdateSettings = viewModel::updateSettings,
@@ -210,9 +233,9 @@ private val NavPillSlot = 152.dp
 /**
  * Wider than the pill is tall, and measured rather than chosen: at 152 the longest label,
  * "Подключение", came out of the rail as "Подключен" — clipped, not ellipsised, so it read as a
- * different word rather than as a truncation.
+ * different word rather than as a truncation. Bumped to 184 dp for comfortable 5-tab rail spacing.
  */
-private val NavRailSlot = 176.dp
+private val NavRailSlot = 184.dp
 
 @Composable
 internal fun TvConnectScreen(
@@ -475,7 +498,7 @@ fun TvNavigationBar(
     ) {
         if (vertical) {
             Column(
-                Modifier.fillMaxSize().padding(12.dp),
+                Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 TvDestination.entries.forEachIndexed { index, item ->
@@ -483,18 +506,23 @@ fun TvNavigationBar(
                         item = item,
                         selected = selected,
                         onSelected = onSelected,
+                        vertical = true,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         focusRequester = if (index == 0) firstFocusRequester else null,
                     )
                 }
             }
         } else {
-            Row(Modifier.fillMaxSize().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 TvDestination.entries.forEachIndexed { index, item ->
                     TvNavigationItem(
                         item = item,
                         selected = selected,
                         onSelected = onSelected,
+                        vertical = false,
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         focusRequester = if (index == 0) firstFocusRequester else null,
                     )
@@ -509,6 +537,7 @@ private fun TvNavigationItem(
     item: TvDestination,
     selected: TvDestination,
     onSelected: (TvDestination) -> Unit,
+    vertical: Boolean,
     modifier: Modifier,
     focusRequester: FocusRequester?,
 ) {
@@ -530,12 +559,15 @@ private fun TvNavigationItem(
         item == selected -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
+    // With 5 tabs inside the horizontal pill, a softer 24dp radius and labelSmall keep even the
+    // longest labels ("Subscriptions" / "Подключение") unclipped and clear of the pill's corners.
+    val itemShape = if (vertical) RoundedCornerShape(percent = 50) else RoundedCornerShape(24.dp)
     Column(
         modifier
-            .padding(4.dp)
+            .padding(horizontal = if (vertical) 4.dp else 2.dp, vertical = 4.dp)
             .testTag("navigation-${item.name.lowercase()}")
             .scale(scale)
-            .clip(RoundedCornerShape(percent = 50))
+            .clip(itemShape)
             .background(container)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .clickable(interactionSource = interaction, indication = null) { onSelected(item) }
@@ -543,13 +575,15 @@ private fun TvNavigationItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(item.icon, null, Modifier.size(28.dp), tint = content)
-        Spacer(Modifier.height(6.dp))
+        Icon(item.icon, null, Modifier.size(if (vertical) 26.dp else 24.dp), tint = content)
+        Spacer(Modifier.height(4.dp))
         Text(
             stringResource(item.label),
-            style = MaterialTheme.typography.labelMedium,
+            style = if (vertical) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelSmall,
             color = content,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
