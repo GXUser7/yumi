@@ -113,6 +113,50 @@ class XrayConfigDumpTest {
                 tls = tls,
                 transport = TransportOptions.Xhttp(path = "/x", host = "cdn.example.com", mode = "stream-up"),
             ),
+            "vless-xhttp-packet-up-header" to node(
+                "vless-xhttp-packet-up-header",
+                ProxySettings.Vless(uuid = uuid),
+                tls = tls,
+                transport = TransportOptions.Xhttp(
+                    path = "/x",
+                    host = "cdn.example.com",
+                    mode = "packet-up",
+                    extraJson = """{"uplinkDataPlacement":"header","uplinkDataKey":"X-Data","uplinkChunkSize":"2048-3072","uplinkHTTPMethod":"GET","xPaddingBytes":"100-500","xPaddingPlacement":"cookie","xPaddingMethod":"tokenish","sessionIDPlacement":"header","seqPlacement":"query","sessionIDTable":"hex","sessionIDLength":"8-12","serverMaxHeaderBytes":8192,"xmux":{"maxConnections":0,"maxConcurrency":"8-16","hKeepAlivePeriod":60}}""",
+                ),
+            ),
+            "vless-xhttp-sanitized-auto-header" to node(
+                "vless-xhttp-sanitized-auto-header",
+                ProxySettings.Vless(uuid = uuid),
+                tls = tls,
+                transport = TransportOptions.Xhttp(
+                    path = "/x",
+                    host = "cdn.example.com",
+                    mode = "auto",
+                    extraJson = """{"uplinkDataPlacement":"header","uplinkDataKey":"X-Data","uplinkChunkSize":"2048-3072","uplinkHTTPMethod":"GET","xPaddingBytes":"0-100","xPaddingPlacement":"bad","xPaddingMethod":"bad","sessionIDPlacement":"body","seqPlacement":"bad","sessionIDTable":"hex","sessionIDLength":"4","serverMaxHeaderBytes":-1,"noGRPCHeader":"true","scMaxBufferedPosts":"30","xmux":{"maxConnections":"1-4","maxConcurrency":"16-32","hKeepAlivePeriod":"bad"},"downloadSettings":{"address":"dl.example.com","port":443,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"dl.example.com","allowInsecure":true,"fingerprint":"unsafe"},"xhttpSettings":{"host":"dl.example.com","path":"/dl","mode":"stream-up","uplinkDataPlacement":"cookie","uplinkHTTPMethod":"GET","extra":{"uplinkDataPlacement":"header","xPaddingBytes":"100-200"}}}}""",
+                ),
+            ),
+            "vless-xhttp-sanitized-stream-one" to node(
+                "vless-xhttp-sanitized-stream-one",
+                ProxySettings.Vless(uuid = uuid),
+                tls = tls,
+                transport = TransportOptions.Xhttp(
+                    path = "/x",
+                    host = "cdn.example.com",
+                    mode = "stream-one",
+                    extraJson = """{"UplinkDataPlacement":"cookie","uplinkHTTPMethod":"get","downloadSettings":{"address":"dl.example.com","port":443,"network":"xhttp","security":"tls"},"xPaddingBytes":"100-400"}""",
+                ),
+            ),
+            "vless-xhttp-sanitized-unknown-mode" to node(
+                "vless-xhttp-sanitized-unknown-mode",
+                ProxySettings.Vless(uuid = uuid),
+                tls = tls,
+                transport = TransportOptions.Xhttp(
+                    path = "/x",
+                    host = "cdn.example.com",
+                    mode = "invalid-mode",
+                    extraJson = """{"uplinkDataPlacement":"header","sessionIDTable":"абвгдеёжзийклмно","sessionIDLength":"16","downloadSettings":{"network":"xhttp","security":"reality","realitySettings":{"publicKey":"not-32-bytes","masterKeyLog":"/tmp/leak.log"}}}""",
+                ),
+            ),
             "vless-grpc" to node(
                 "vless-grpc",
                 ProxySettings.Vless(uuid = uuid),

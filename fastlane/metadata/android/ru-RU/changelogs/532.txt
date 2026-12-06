@@ -1,0 +1,2 @@
+- Исправлена ошибка запуска ядра Xray (`UplinkDataPlacement can be header only in packet-up mode` и аналогичные ошибки XHTTP), мешавшая подключению при включённой автозамене сервера.
+- Усилена санитизация XHTTP `extra` и `downloadSettings` (нормализация `mode`, отбрасывание несовместимых полей вне `packet-up` и в `stream-one`, проверка `xPaddingBytes`/`sessionID*`/`xmux`/типов JSON и ключей REALITY, удаление `masterKeyLog`) с сохранением рабочих `packet-up` конфигов.

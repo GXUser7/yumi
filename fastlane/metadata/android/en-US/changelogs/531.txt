@@ -1,0 +1,2 @@
+- Fixed Xray core startup failures caused by mode-incompatible XHTTP settings in subscriptions (`uplinkDataPlacement: "header"`/`"cookie"` or `uplinkHTTPMethod: "GET"` outside `packet-up` mode) when automatic failover is enabled.
+- Hardened XHTTP `extra` and nested `downloadSettings` sanitization (mode, padding, sessionID, xmux, strict JSON types, REALITY keys, stripping `masterKeyLog`) while keeping valid `packet-up` configs intact.

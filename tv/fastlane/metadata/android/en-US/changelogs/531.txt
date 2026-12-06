@@ -1,0 +1,2 @@
+- Fixed Xray core startup failures caused by malformed or mode-incompatible XHTTP settings in subscriptions (such as `uplinkDataPlacement: "header"`/`"cookie"` or `uplinkHTTPMethod: "GET"` outside `packet-up` mode), which could block connecting when automatic failover was enabled on Android TV.
+- Hardened XHTTP `extra` and nested `downloadSettings` sanitization across live and probe configurations while keeping valid `packet-up` configs intact.
