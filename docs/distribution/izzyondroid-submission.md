@@ -45,7 +45,7 @@
 ### Бейдж IzzyOnDroid (добавить в `README.md` / `README.en.md` после одобрения)
 
 ```markdown
-[![IzzyOnDroid](https://img.shields.io/endpoint?url=https://apt.izzysoft.de/fdroid/api/v1/shield/com.mydrop.vpn&style=flat-square&labelColor=1E1612&color=F2B8A0)](https://apt.izzysoft.de/fdroid/index/apk/com.mydrop.vpn)
+[![IzzyOnDroid](https://img.shields.io/endpoint?url=https://apt.izzysoft.de/fdroid/api/v1/shield/com.mydrop.vpn&style=flat-square&labelColor=13172B&color=8EB4FF)](https://apt.izzysoft.de/fdroid/index/apk/com.mydrop.vpn)
 ```
 
 ---

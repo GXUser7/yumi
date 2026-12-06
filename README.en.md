@@ -10,14 +10,14 @@ Subscriptions, servers from a link or a QR code, your own DNS resolvers, a telev
 
 <br>
 
-[![Release](https://img.shields.io/github/v/release/GXUser7/yumi?style=flat-square&label=release&labelColor=1E1612&color=F2B8A0)](https://github.com/GXUser7/yumi/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/GXUser7/yumi/total?style=flat-square&label=downloads&labelColor=1E1612&color=F2B8A0)](https://github.com/GXUser7/yumi/releases)
-[![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-F2B8A0?style=flat-square&labelColor=1E1612)](#installation)
-[![Xray-core](https://img.shields.io/badge/core-Xray-F2B8A0?style=flat-square&labelColor=1E1612)](https://github.com/XTLS/Xray-core)
-[![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203%20Expressive-F2B8A0?style=flat-square&labelColor=1E1612)](#building-from-source)
-[![License](https://img.shields.io/github/license/GXUser7/yumi?style=flat-square&label=license&labelColor=1E1612&color=F2B8A0)](#license)
-[![Telegram](https://img.shields.io/badge/Telegram-channel-F2B8A0?style=flat-square&labelColor=1E1612&logo=telegram&logoColor=white)](https://t.me/MaterialYouCloud)
-[![Obtainium](https://img.shields.io/badge/Obtainium-install-F2B8A0?style=flat-square&labelColor=1E1612)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.mydrop.vpn%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FGXUser7%2Fyumi%22%2C%22author%22%3A%22GXUser7%22%2C%22name%22%3A%22Yumi%22%2C%22additionalSettings%22%3A%22%7B%5C%22includePrereleases%5C%22%3Afalse%2C%5C%22fallbackToOlderReleases%5C%22%3Atrue%2C%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22filterReleaseNotesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22verifyLatestTag%5C%22%3Afalse%2C%5C%22dontSortReleasesList%5C%22%3Afalse%2C%5C%22useLatestAssetDateAsReleaseDate%5C%22%3Afalse%2C%5C%22trackOnly%5C%22%3Afalse%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%22%5C%22%2C%5C%22versionDetection%5C%22%3Atrue%2C%5C%22releaseDateAsVersion%5C%22%3Afalse%2C%5C%22useVersionCodeAsOSVersion%5C%22%3Afalse%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Eyumi-%5B0-9%5D%5C%22%2C%5C%22invertAPKFilter%5C%22%3Afalse%2C%5C%22autoApkFilterByArch%5C%22%3Atrue%2C%5C%22shizukuPretendToBeGooglePlay%5C%22%3Afalse%2C%5C%22exemptFromBackgroundUpdates%5C%22%3Afalse%2C%5C%22skipUpdateNotifications%5C%22%3Afalse%7D%22%7D)
+[![Release](https://img.shields.io/github/v/release/GXUser7/yumi?style=flat-square&label=release&labelColor=13172B&color=8EB4FF)](https://github.com/GXUser7/yumi/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/GXUser7/yumi/total?style=flat-square&label=downloads&labelColor=13172B&color=8EB4FF)](https://github.com/GXUser7/yumi/releases)
+[![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-8EB4FF?style=flat-square&labelColor=13172B)](#installation)
+[![Xray-core](https://img.shields.io/badge/core-Xray-8EB4FF?style=flat-square&labelColor=13172B)](https://github.com/XTLS/Xray-core)
+[![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203%20Expressive-8EB4FF?style=flat-square&labelColor=13172B)](#building-from-source)
+[![License](https://img.shields.io/github/license/GXUser7/yumi?style=flat-square&label=license&labelColor=13172B&color=8EB4FF)](#license)
+[![Telegram](https://img.shields.io/badge/Telegram-channel-8EB4FF?style=flat-square&labelColor=13172B&logo=telegram&logoColor=white)](https://t.me/MaterialYouCloud)
+[![Obtainium](https://img.shields.io/badge/Obtainium-install-8EB4FF?style=flat-square&labelColor=13172B)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.mydrop.vpn%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FGXUser7%2Fyumi%22%2C%22author%22%3A%22GXUser7%22%2C%22name%22%3A%22Yumi%22%2C%22additionalSettings%22%3A%22%7B%5C%22includePrereleases%5C%22%3Afalse%2C%5C%22fallbackToOlderReleases%5C%22%3Atrue%2C%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22filterReleaseNotesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22verifyLatestTag%5C%22%3Afalse%2C%5C%22dontSortReleasesList%5C%22%3Afalse%2C%5C%22useLatestAssetDateAsReleaseDate%5C%22%3Afalse%2C%5C%22trackOnly%5C%22%3Afalse%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%22%5C%22%2C%5C%22versionDetection%5C%22%3Atrue%2C%5C%22releaseDateAsVersion%5C%22%3Afalse%2C%5C%22useVersionCodeAsOSVersion%5C%22%3Afalse%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Eyumi-%5B0-9%5D%5C%22%2C%5C%22invertAPKFilter%5C%22%3Afalse%2C%5C%22autoApkFilterByArch%5C%22%3Atrue%2C%5C%22shizukuPretendToBeGooglePlay%5C%22%3Afalse%2C%5C%22exemptFromBackgroundUpdates%5C%22%3Afalse%2C%5C%22skipUpdateNotifications%5C%22%3Afalse%7D%22%7D)
 
 <br>
 
@@ -27,7 +27,7 @@ Subscriptions, servers from a link or a QR code, your own DNS resolvers, a telev
 
 <br>
 
-<img src="docs/banner.png" width="100%" alt="Tunnel off, speed test, protected connection, session statistics and the TV remote">
+<img src="docs/banner-v2.png" width="100%" alt="Tunnel off, server list, protected connection, session statistics and geo-zones map">
 
 </div>
 
@@ -56,12 +56,21 @@ Subscriptions, servers from a link or a QR code, your own DNS resolvers, a telev
 
 ## Easy for parents and non-technical users
 
+<table>
+  <tr>
+    <td width="62%" valign="middle">
+
 Set Yumi up once — for yourself, your parents, or anyone who never wants to touch networking terminology — and forget about "it stopped working again" calls.
 
 - **“Breeze” settings mode:** enabled by default, showing only the essentials in plain words (“Smart” mode for local sites and banking, ad blocking, app selection, fastest-server auto-pick, and automatic stall recovery). Full fine-grained controls are one tap away under **“Under the hood”** and stay completely in sync.
 - **“Recommended” hints and smart defaults out of the box:** optimal routing, encrypted DNS lookup, and subscription auto-refresh are turned on from first launch, while clean “Recommended” badges show which switches are best left alone (and can be hidden with one toggle).
 - **Filters + automatic failover:** pick the countries you want once in Servers and turn on “Fix stalled connection” — when a server stalls or mobile whitelists kick in, Yumi moves to a live server inside your filter on its own.
 - **One button and a TV remote:** one big Connect button on the home screen, routing databases download and apply automatically, and the television can be driven entirely from the phone.
+
+</td>
+    <td width="38%" align="center"><img src="docs/screenshots/settings-v2.jpg" width="260" alt="Settings in Breeze mode"></td>
+  </tr>
+</table>
 
 <br>
 
@@ -80,13 +89,13 @@ Set Yumi up once — for yourself, your parents, or anyone who never wants to to
 - **A quick settings tile and 1×1 home-screen widget**, auto-start on boot and support for "Always-on VPN".
 
 </td>
-    <td width="38%" align="center"><img src="docs/screenshots/tunnel-off.png" width="260" alt="Tunnel off"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/tunnel-off-v2.jpg" width="260" alt="Tunnel off"></td>
   </tr>
 </table>
 
 <table>
   <tr>
-    <td width="38%" align="center"><img src="docs/screenshots/subscriptions.png" width="260" alt="Subscriptions"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/subscriptions-v2.jpg" width="260" alt="Subscriptions"></td>
     <td width="62%" valign="middle">
 
 ### Servers and subscriptions
@@ -115,7 +124,7 @@ Set Yumi up once — for yourself, your parents, or anyone who never wants to to
 - **Notices about what it repaired by itself** — a replaced server, a replaced resolver, an emptied list, a new version; four separate switches.
 
 </td>
-    <td width="38%" align="center"><img src="docs/screenshots/connected.png" width="260" alt="Connected"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/connected-v2.jpg" width="260" alt="Connected"></td>
   </tr>
 </table>
 
@@ -147,7 +156,7 @@ happens — which is exactly why nobody learns that it did.
 
 <table>
   <tr>
-    <td width="38%" align="center"><img src="docs/screenshots/speed.png" width="260" alt="Speed test"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/speed-v2.jpg" width="260" alt="Speed test"></td>
     <td width="62%" valign="middle">
 
 ### Latency and speed
@@ -160,6 +169,10 @@ happens — which is exactly why nobody learns that it did.
   </tr>
 </table>
 
+<table>
+  <tr>
+    <td width="62%" valign="middle">
+
 ### DNS and routing
 
 - **DNS resolvers are objects just like servers:** added by a link (a DoH address, `tcp://`, `udp://`, a bare address or an `sdns://` stamp), stored as a list and switched with a single tap, including on a live tunnel.
@@ -171,6 +184,11 @@ happens — which is exactly why nobody learns that it did.
 - **Routing databases** (`geoip.dat` and `geosite.dat`, some 24 MB) are fetched on their own and immediately applied to an active tunnel without reconnecting by hand; settings show whether they are on disk, with a button to refresh. Until they are there, the country rules are left out of the configuration — and that is shown rather than hidden.
 - **Also:** local network bypass, ad-domain blocking and per-app split tunnelling with IP-leak protection.
 
+</td>
+    <td width="38%" align="center"><img src="docs/screenshots/rules-v2.jpg" width="260" alt="Custom routing rules"></td>
+  </tr>
+</table>
+
 ### And also
 
 - **Two settings modes:** the plain-language **“Breeze”** mode (default) with hideable “Recommended” badges and the full **“Under the hood”** mode, kept completely in sync.
@@ -178,6 +196,20 @@ happens — which is exactly why nobody learns that it did.
 - **English and Russian** — the system language by default, or pick one in settings.
 - **A dark theme with an AMOLED mode** and a palette taken from the system wallpaper.
 - **The core's journal** right inside the app.
+
+<details>
+<summary><b>More screens</b></summary>
+<br>
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/servers-v2.jpg" width="175" alt="Server list"><br><sub>Servers</sub></td>
+    <td align="center"><img src="docs/screenshots/session-v2.jpg" width="175" alt="Session statistics"><br><sub>Session</sub></td>
+    <td align="center"><img src="docs/screenshots/zones-map-v2.jpg" width="175" alt="Whitelist geo-zones map"><br><sub>Geo-zones map</sub></td>
+    <td align="center"><img src="docs/screenshots/failover-v2.jpg" width="175" alt="Automatic server replacement"><br><sub>Failover</sub></td>
+    <td align="center"><img src="docs/screenshots/split-tunneling-v2.jpg" width="175" alt="Per-app split tunnelling"><br><sub>Split tunnelling</sub></td>
+  </tr>
+</table>
+</details>
 
 <br>
 

@@ -10,14 +10,14 @@
 
 <br>
 
-[![Релиз](https://img.shields.io/github/v/release/GXUser7/yumi?style=flat-square&label=release&labelColor=1E1612&color=F2B8A0)](https://github.com/GXUser7/yumi/releases/latest)
-[![Загрузки](https://img.shields.io/github/downloads/GXUser7/yumi/total?style=flat-square&label=downloads&labelColor=1E1612&color=F2B8A0)](https://github.com/GXUser7/yumi/releases)
-[![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-F2B8A0?style=flat-square&labelColor=1E1612)](#установка)
-[![Xray-core](https://img.shields.io/badge/core-Xray-F2B8A0?style=flat-square&labelColor=1E1612)](https://github.com/XTLS/Xray-core)
-[![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203%20Expressive-F2B8A0?style=flat-square&labelColor=1E1612)](#сборка-из-исходников)
-[![Лицензия](https://img.shields.io/github/license/GXUser7/yumi?style=flat-square&label=license&labelColor=1E1612&color=F2B8A0)](#лицензия)
-[![Telegram](https://img.shields.io/badge/Telegram-канал-F2B8A0?style=flat-square&labelColor=1E1612&logo=telegram&logoColor=white)](https://t.me/MaterialYouCloud)
-[![Obtainium](https://img.shields.io/badge/Obtainium-установить-F2B8A0?style=flat-square&labelColor=1E1612)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.mydrop.vpn%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FGXUser7%2Fyumi%22%2C%22author%22%3A%22GXUser7%22%2C%22name%22%3A%22Yumi%22%2C%22additionalSettings%22%3A%22%7B%5C%22includePrereleases%5C%22%3Afalse%2C%5C%22fallbackToOlderReleases%5C%22%3Atrue%2C%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22filterReleaseNotesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22verifyLatestTag%5C%22%3Afalse%2C%5C%22dontSortReleasesList%5C%22%3Afalse%2C%5C%22useLatestAssetDateAsReleaseDate%5C%22%3Afalse%2C%5C%22trackOnly%5C%22%3Afalse%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%22%5C%22%2C%5C%22versionDetection%5C%22%3Atrue%2C%5C%22releaseDateAsVersion%5C%22%3Afalse%2C%5C%22useVersionCodeAsOSVersion%5C%22%3Afalse%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Eyumi-%5B0-9%5D%5C%22%2C%5C%22invertAPKFilter%5C%22%3Afalse%2C%5C%22autoApkFilterByArch%5C%22%3Atrue%2C%5C%22shizukuPretendToBeGooglePlay%5C%22%3Afalse%2C%5C%22exemptFromBackgroundUpdates%5C%22%3Afalse%2C%5C%22skipUpdateNotifications%5C%22%3Afalse%7D%22%7D)
+[![Релиз](https://img.shields.io/github/v/release/GXUser7/yumi?style=flat-square&label=release&labelColor=13172B&color=8EB4FF)](https://github.com/GXUser7/yumi/releases/latest)
+[![Загрузки](https://img.shields.io/github/downloads/GXUser7/yumi/total?style=flat-square&label=downloads&labelColor=13172B&color=8EB4FF)](https://github.com/GXUser7/yumi/releases)
+[![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-8EB4FF?style=flat-square&labelColor=13172B)](#установка)
+[![Xray-core](https://img.shields.io/badge/core-Xray-8EB4FF?style=flat-square&labelColor=13172B)](https://github.com/XTLS/Xray-core)
+[![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203%20Expressive-8EB4FF?style=flat-square&labelColor=13172B)](#сборка-из-исходников)
+[![Лицензия](https://img.shields.io/github/license/GXUser7/yumi?style=flat-square&label=license&labelColor=13172B&color=8EB4FF)](#лицензия)
+[![Telegram](https://img.shields.io/badge/Telegram-канал-8EB4FF?style=flat-square&labelColor=13172B&logo=telegram&logoColor=white)](https://t.me/MaterialYouCloud)
+[![Obtainium](https://img.shields.io/badge/Obtainium-установить-8EB4FF?style=flat-square&labelColor=13172B)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.mydrop.vpn%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FGXUser7%2Fyumi%22%2C%22author%22%3A%22GXUser7%22%2C%22name%22%3A%22Yumi%22%2C%22additionalSettings%22%3A%22%7B%5C%22includePrereleases%5C%22%3Afalse%2C%5C%22fallbackToOlderReleases%5C%22%3Atrue%2C%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22filterReleaseNotesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22verifyLatestTag%5C%22%3Afalse%2C%5C%22dontSortReleasesList%5C%22%3Afalse%2C%5C%22useLatestAssetDateAsReleaseDate%5C%22%3Afalse%2C%5C%22trackOnly%5C%22%3Afalse%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%22%5C%22%2C%5C%22versionDetection%5C%22%3Atrue%2C%5C%22releaseDateAsVersion%5C%22%3Afalse%2C%5C%22useVersionCodeAsOSVersion%5C%22%3Afalse%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Eyumi-%5B0-9%5D%5C%22%2C%5C%22invertAPKFilter%5C%22%3Afalse%2C%5C%22autoApkFilterByArch%5C%22%3Atrue%2C%5C%22shizukuPretendToBeGooglePlay%5C%22%3Afalse%2C%5C%22exemptFromBackgroundUpdates%5C%22%3Afalse%2C%5C%22skipUpdateNotifications%5C%22%3Afalse%7D%22%7D)
 
 <br>
 
@@ -27,7 +27,7 @@
 
 <br>
 
-<img src="docs/banner.png" width="100%" alt="Туннель выключен, замер скорости, защищённое подключение, статистика сессии и пульт телевизора">
+<img src="docs/banner-v2.png" width="100%" alt="Туннель выключен, список серверов, защищённое подключение, статистика сессии и карта зон">
 
 </div>
 
@@ -56,12 +56,21 @@
 
 ## Удобно для родителей и тех, кто не хочет разбираться
 
+<table>
+  <tr>
+    <td width="62%" valign="middle">
+
 Yumi удобно настроить один раз — для себя, родителей или тех, кто совсем не разбирается в сетях, — и забыть без звонков «у меня опять ничего не работает».
 
 - **Режим настроек «Налегке»:** включён по умолчанию и показывает только главное простыми словами («Умный» режим для российских сайтов и банков, блокировка рекламы, выбор приложений, автовыбор быстрого сервера и автозамена при зависании). Все тонкие параметры открываются в одно нажатие в **«Под капотом»** и полностью синхронизируются с простым режимом.
 - **Подсказки «Рекомендуется» и настройки из коробки:** оптимальные параметры маршрутизации, защищённого DNS и автообновления уже включены сразу после установки, а чистые плашки «Рекомендуется» подсказывают, что лучше оставить как есть (отключаются в один тап).
 - **Фильтры и автозамена на лету:** достаточно один раз отобрать нужные страны в «Серверах» и включить «Чинить связь при зависании» — при сбое или белых списках Yumi сама переключится на живой сервер внутри фильтра.
 - **Одна кнопка и пульт для ТВ:** одна крупная кнопка подключения на главном экране, базы маршрутизации скачиваются и применяются сами, а телевизором можно полностью управлять с телефона.
+
+</td>
+    <td width="38%" align="center"><img src="docs/screenshots/settings-v2.jpg" width="260" alt="Настройки в режиме «Налегке»"></td>
+  </tr>
+</table>
 
 <br>
 
@@ -80,13 +89,13 @@ Yumi удобно настроить один раз — для себя, род
 - **Плитка в шторке и виджет 1×1**, автозапуск при загрузке и поддержка «Постоянного VPN».
 
 </td>
-    <td width="38%" align="center"><img src="docs/screenshots/tunnel-off.png" width="260" alt="Туннель выключен"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/tunnel-off-v2.jpg" width="260" alt="Туннель выключен"></td>
   </tr>
 </table>
 
 <table>
   <tr>
-    <td width="38%" align="center"><img src="docs/screenshots/subscriptions.png" width="260" alt="Подписки"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/subscriptions-v2.jpg" width="260" alt="Подписки"></td>
     <td width="62%" valign="middle">
 
 ### Серверы и подписки
@@ -115,7 +124,7 @@ Yumi удобно настроить один раз — для себя, род
 - **Уведомления о том, что чинилось само** — замена сервера, замена DNS, опустевший список, новая версия; четыре отдельных переключателя.
 
 </td>
-    <td width="38%" align="center"><img src="docs/screenshots/connected.png" width="260" alt="Подключено"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/connected-v2.jpg" width="260" alt="Подключено"></td>
   </tr>
 </table>
 
@@ -146,7 +155,7 @@ Yumi удобно настроить один раз — для себя, род
 
 <table>
   <tr>
-    <td width="38%" align="center"><img src="docs/screenshots/speed.png" width="260" alt="Замер скорости"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/speed-v2.jpg" width="260" alt="Замер скорости"></td>
     <td width="62%" valign="middle">
 
 ### Задержка и скорость
@@ -159,6 +168,10 @@ Yumi удобно настроить один раз — для себя, род
   </tr>
 </table>
 
+<table>
+  <tr>
+    <td width="62%" valign="middle">
+
 ### DNS и маршрутизация
 
 - **DNS-резолверы — такие же объекты, как серверы:** добавляются ссылкой (DoH-адрес, `tcp://`, `udp://`, голый адрес или `sdns://`-штамп), хранятся списком и переключаются одним нажатием, в том числе на поднятом туннеле.
@@ -170,6 +183,11 @@ Yumi удобно настроить один раз — для себя, род
 - **Базы маршрутизации** (`geoip.dat` и `geosite.dat`, около 24 МБ) скачиваются сами и сразу применяются на активном туннеле без ручного переподключения; в настройках видно, лежат ли они на диске, и есть кнопка обновить. Пока их нет, правила по странам в конфиг не попадают — и это видно, а не прячется.
 - **Ещё:** обход локальной сети, блокировка рекламных доменов и раздельное туннелирование по приложениям с защитой от утечки IP.
 
+</td>
+    <td width="38%" align="center"><img src="docs/screenshots/rules-v2.jpg" width="260" alt="Свои правила маршрутизации"></td>
+  </tr>
+</table>
+
 ### И ещё
 
 - **Два режима настроек:** простой режим **«Налегке»** (по умолчанию) с отключаемыми подсказками «Рекомендуется» и полный **«Под капотом»** — с полной синхронизацией всех параметров.
@@ -177,6 +195,20 @@ Yumi удобно настроить один раз — для себя, род
 - **Русский и английский** — по умолчанию язык системы, в настройках можно выбрать явно.
 - **Тёмная тема с AMOLED-режимом** и палитра из обоев системы.
 - **Журнал ядра** прямо в приложении.
+
+<details>
+<summary><b>Ещё экраны</b></summary>
+<br>
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/servers-v2.jpg" width="175" alt="Список серверов"><br><sub>Серверы</sub></td>
+    <td align="center"><img src="docs/screenshots/session-v2.jpg" width="175" alt="Статистика сессии"><br><sub>За сессию</sub></td>
+    <td align="center"><img src="docs/screenshots/zones-map-v2.jpg" width="175" alt="Карта зон белых списков"><br><sub>Карта зон</sub></td>
+    <td align="center"><img src="docs/screenshots/failover-v2.jpg" width="175" alt="Подмена сервера"><br><sub>Подмена сервера</sub></td>
+    <td align="center"><img src="docs/screenshots/split-tunneling-v2.jpg" width="175" alt="Раздельное туннелирование"><br><sub>Приложения</sub></td>
+  </tr>
+</table>
+</details>
 
 <br>
 
