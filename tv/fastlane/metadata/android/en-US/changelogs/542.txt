@@ -1,0 +1,3 @@
+- Fixed Apollo / Sunshine (Moonlight / Artemis) RTSP timeouts on Android TV (#14): server-side TCP FIN now propagates immediately without a 30-second stall.
+- True OS-level LAN route bypass on Android TV (`bypassLan`, API 28+), covering mDNS/WoL, Tailscale and Radmin VPN; toggling `bypassLan` or MTU rebuilds TUN immediately.
+- Subscriptions refresh immediately on launch on TV; fast connect streams live latency updates and finishes remaining server pings in the background.

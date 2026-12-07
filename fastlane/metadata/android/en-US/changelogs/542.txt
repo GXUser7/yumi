@@ -1,0 +1,3 @@
+- Fixed Apollo / Sunshine (Moonlight / Artemis) RTSP handshake timeouts (#14): server-side TCP FIN now propagates immediately without a 30-second stall.
+- True OS-level LAN route bypass (`bypassLan`) including mDNS/WoL, Tailscale (`100.64.0.0/10`) and Radmin VPN (`26.0.0.0/8`); changing `bypassLan` or MTU rebuilds TUN immediately.
+- Subscriptions now refresh immediately on launch; fast connect streams live pings and finishes measuring remaining servers in the background.
