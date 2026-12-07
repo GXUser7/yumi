@@ -1,11 +1,14 @@
 package com.mydrop.vpn.data
 
+import com.mydrop.vpn.core.format.Elapsed
+import com.mydrop.vpn.core.format.elapsedSince
 import com.mydrop.vpn.core.model.Subscription
 import com.sun.net.httpserver.HttpServer
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -182,4 +185,189 @@ class SubscriptionSchedulerTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `startup refresh runs immediately even when subscription was updated seconds ago and periodic autoUpdate is off`() =
+        runTest {
+            val hits = AtomicInteger(0)
+            val server = startFakeSubscriptionServer(hits)
+            val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val schedulerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+            try {
+                val dir = folder.newFolder()
+                val strings = TestStrings()
+                val logs = LogRepository(strings)
+                val settings = SettingsRepository(dir, ioScope)
+                settings.update {
+                    it.copy(
+                        subscriptionAutoUpdate = false,
+                        subscriptionUpdateOnStart = true,
+                        subscriptionUpdateMinutes = 60,
+                    )
+                }
+                val previousUpdatedAt = System.currentTimeMillis() - 10_000L
+                val profiles = ProfileRepository(dir, ioScope)
+                profiles.addSubscription(
+                    Subscription(
+                        id = "sub-1",
+                        name = "Test",
+                        url = "http://127.0.0.1:${server.address.port}/sub",
+                        enabled = true,
+                        userAgentOverride = "YumiTest/1.0",
+                        lastUpdatedEpochMillis = previousUpdatedAt,
+                    ),
+                )
+                val service = SubscriptionService(logs = logs, strings = strings)
+                val refresher = SubscriptionRefresher(profiles, service, logs, strings)
+                val now = AtomicLong(previousUpdatedAt + 10_000L)
+
+                val scheduler = SubscriptionScheduler(
+                    profiles = profiles,
+                    settings = settings,
+                    refresher = refresher,
+                    logs = logs,
+                    scope = schedulerScope,
+                    refreshOnStart = false,
+                    clock = { now.get() },
+                )
+                scheduler.start()
+                runCurrent()
+
+                awaitCondition {
+                    hits.get() == 1 &&
+                        (profiles.state.value.subscriptions.single().lastUpdatedEpochMillis ?: 0L) > previousUpdatedAt
+                }
+                val updatedAt = profiles.state.value.subscriptions.single().lastUpdatedEpochMillis
+                assertEquals(Elapsed.JustNow, elapsedSince(updatedAt))
+
+                // Periodic tick must NOT fetch while subscriptionAutoUpdate is false.
+                advanceTimeBy(2 * 60_000L)
+                runCurrent()
+                Thread.sleep(50)
+                assertEquals(1, hits.get())
+            } finally {
+                schedulerScope.cancel()
+                ioScope.cancel()
+                server.stop(0)
+            }
+        }
+
+    @Test
+    fun `cold start plus immediate onAppOpened deduplicates within window but refreshes again after dedupe window`() =
+        runTest {
+            val hits = AtomicInteger(0)
+            val server = startFakeSubscriptionServer(hits)
+            val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val schedulerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+            try {
+                val dir = folder.newFolder()
+                val strings = TestStrings()
+                val logs = LogRepository(strings)
+                val settings = SettingsRepository(dir, ioScope)
+                settings.update {
+                    it.copy(
+                        subscriptionAutoUpdate = false,
+                        subscriptionUpdateOnStart = true,
+                    )
+                }
+                val profiles = ProfileRepository(dir, ioScope)
+                profiles.addSubscription(
+                    Subscription(
+                        id = "sub-1",
+                        name = "Test",
+                        url = "http://127.0.0.1:${server.address.port}/sub",
+                        enabled = true,
+                        userAgentOverride = "YumiTest/1.0",
+                        lastUpdatedEpochMillis = System.currentTimeMillis() - 90_000L,
+                    ),
+                )
+                val service = SubscriptionService(logs = logs, strings = strings)
+                val refresher = SubscriptionRefresher(profiles, service, logs, strings)
+                val now = AtomicLong(1_000_000L)
+
+                val scheduler = SubscriptionScheduler(
+                    profiles = profiles,
+                    settings = settings,
+                    refresher = refresher,
+                    logs = logs,
+                    scope = schedulerScope,
+                    refreshOnStart = false,
+                    clock = { now.get() },
+                )
+                scheduler.start()
+                runCurrent()
+                awaitCondition { hits.get() == 1 }
+
+                // Immediate Activity.onCreate -> onAppOpened during the same cold launch must not double-fetch.
+                now.addAndGet(500L)
+                scheduler.onAppOpened()
+                runCurrent()
+                Thread.sleep(50)
+                assertEquals("Same-launch onAppOpened must deduplicate", 1, hits.get())
+
+                // Reopening the app after the short in-process dedupe window refreshes immediately.
+                now.addAndGet(SubscriptionScheduler.STARTUP_DEDUPE_MILLIS)
+                scheduler.onAppOpened()
+                runCurrent()
+                awaitCondition { hits.get() == 2 }
+                assertEquals(2, hits.get())
+            } finally {
+                schedulerScope.cancel()
+                ioScope.cancel()
+                server.stop(0)
+            }
+        }
+
+    @Test
+    fun `startup refresh stays idle when subscriptionUpdateOnStart and refreshOnStart are both false`() =
+        runTest {
+            val hits = AtomicInteger(0)
+            val server = startFakeSubscriptionServer(hits)
+            val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val schedulerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+            try {
+                val dir = folder.newFolder()
+                val strings = TestStrings()
+                val logs = LogRepository(strings)
+                val settings = SettingsRepository(dir, ioScope)
+                settings.update {
+                    it.copy(
+                        subscriptionAutoUpdate = true,
+                        subscriptionUpdateOnStart = false,
+                        subscriptionUpdateMinutes = 60,
+                    )
+                }
+                val profiles = ProfileRepository(dir, ioScope)
+                profiles.addSubscription(
+                    Subscription(
+                        id = "sub-1",
+                        name = "Test",
+                        url = "http://127.0.0.1:${server.address.port}/sub",
+                        enabled = true,
+                        userAgentOverride = "YumiTest/1.0",
+                        lastUpdatedEpochMillis = System.currentTimeMillis() - 10 * 60_000L,
+                    ),
+                )
+                val service = SubscriptionService(logs = logs, strings = strings)
+                val refresher = SubscriptionRefresher(profiles, service, logs, strings)
+
+                val scheduler = SubscriptionScheduler(
+                    profiles = profiles,
+                    settings = settings,
+                    refresher = refresher,
+                    logs = logs,
+                    scope = schedulerScope,
+                    refreshOnStart = false,
+                )
+                scheduler.start()
+                scheduler.onAppOpened()
+                runCurrent()
+                Thread.sleep(50)
+                assertEquals(0, hits.get())
+            } finally {
+                schedulerScope.cancel()
+                ioScope.cancel()
+                server.stop(0)
+            }
+        }
 }

@@ -23,7 +23,6 @@ import (
 	cserial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns/localdns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/infra/conf/serial"
@@ -175,7 +174,7 @@ func ensureProbeHostLocked() (*core.Instance, error) {
 		_ = h.Close()
 		return nil, err
 	}
-	internet.InitSystemDialer(localdns.New(), compositeObm)
+	internet.InitSystemDialer(compositeDns, compositeObm)
 	probeHost.Store(h)
 	return h, nil
 }
@@ -225,23 +224,71 @@ type supportProbeHandler struct {
 	handler outbound.Handler
 }
 
-type probeJSONDocument struct {
-	Outbounds []conf.OutboundDetourConfig `json:"outbounds"`
+type probeRawDocument struct {
+	Outbounds []json.RawMessage `json:"outbounds"`
 }
 
-// parseProbeOutbounds decodes only the top-level "outbounds" array using standard RFC 8259 JSON,
-// avoiding Xray's byte-by-byte comment stripper and TeeReader on large (500+ server) documents.
-// Falls back to Xray's permissive decoder if the input contains JSONC/JSON5 comments.
-func parseProbeOutbounds(configJSON string) ([]conf.OutboundDetourConfig, error) {
-	var doc probeJSONDocument
+type probeTagHeader struct {
+	Tag string `json:"tag"`
+}
+
+type probeRawOutbound struct {
+	tag    string
+	raw    json.RawMessage
+	parsed *conf.OutboundDetourConfig
+}
+
+func (p *probeRawOutbound) decode() (*conf.OutboundDetourConfig, error) {
+	if p == nil {
+		return nil, errors.New("missing outbound config")
+	}
+	if p.parsed != nil {
+		return p.parsed, nil
+	}
+	var cfg conf.OutboundDetourConfig
+	if err := json.Unmarshal(p.raw, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// parseProbeOutbounds slices only the top-level "outbounds" array into raw JSON entries using
+// standard RFC 8259 JSON so individual target outbounds are decoded lazily inside workers.
+// Isolating per-outbound JSON decoding ensures one malformed streamSettings/mux block cannot
+// abort an entire 500-server sweep and avoids unmarshaling unprobed tail nodes when a sweep is
+// cancelled early. Falls back to Xray's permissive decoder for JSONC/JSON5 inputs with comments.
+func parseProbeOutbounds(configJSON string) ([]probeRawOutbound, error) {
+	var doc probeRawDocument
 	if err := json.Unmarshal([]byte(configJSON), &doc); err == nil {
-		return doc.Outbounds, nil
+		out := make([]probeRawOutbound, 0, len(doc.Outbounds))
+		for _, elem := range doc.Outbounds {
+			var hdr probeTagHeader
+			if err := json.Unmarshal(elem, &hdr); err != nil || hdr.Tag == "" {
+				continue
+			}
+			out = append(out, probeRawOutbound{
+				tag: hdr.Tag,
+				raw: elem,
+			})
+		}
+		return out, nil
 	}
 	jsonCfg, err := serial.DecodeJSONConfig(strings.NewReader(configJSON))
 	if err != nil {
 		return nil, err
 	}
-	return jsonCfg.OutboundConfigs, nil
+	out := make([]probeRawOutbound, 0, len(jsonCfg.OutboundConfigs))
+	for i := range jsonCfg.OutboundConfigs {
+		ob := jsonCfg.OutboundConfigs[i]
+		if ob.Tag == "" {
+			continue
+		}
+		out = append(out, probeRawOutbound{
+			tag:    ob.Tag,
+			parsed: &ob,
+		})
+	}
+	return out, nil
 }
 
 // StartProbe measures each requested outbound tag inside configJSON using ephemeral handlers on an
@@ -308,12 +355,12 @@ func StartProbe(
 	}
 
 	runPrefix := fmt.Sprintf("probe-%d-", probeRunSeq.Add(1))
-	targetConfigs := make(map[string]*conf.OutboundDetourConfig, len(wanted))
-	supportConfigs := make([]*conf.OutboundDetourConfig, 0, 4)
+	targetConfigs := make(map[string]*probeRawOutbound, len(wanted))
+	supportConfigs := make([]*probeRawOutbound, 0, 4)
 
 	for i := range rawOutbounds {
 		ob := &rawOutbounds[i]
-		origTag := ob.Tag
+		origTag := ob.tag
 		if origTag != "" && wantedSet[origTag] {
 			if _, exists := targetConfigs[origTag]; !exists {
 				targetConfigs[origTag] = ob
@@ -325,7 +372,11 @@ func StartProbe(
 
 	supportTagMap := make(map[string]string, len(supportConfigs))
 	supportHandlers := make([]supportProbeHandler, 0, len(supportConfigs))
-	for _, rawOb := range supportConfigs {
+	for _, rawEntry := range supportConfigs {
+		rawOb, err := rawEntry.decode()
+		if err != nil {
+			continue
+		}
 		origTag := rawOb.Tag
 		pbOb, err := rawOb.Build()
 		if err != nil {
@@ -365,6 +416,20 @@ func StartProbe(
 	}
 	close(jobs)
 
+	// Serialize callback delivery so JNI callers never observe concurrent OnResult invocations
+	// and cancelled sweeps suppress late emissions without deadlocking if OnResult calls Cancel().
+	var emitMu sync.Mutex
+	emit := func(tag string, delay int) {
+		if cb == nil || probeCtx.Err() != nil {
+			return
+		}
+		emitMu.Lock()
+		if probeCtx.Err() == nil {
+			cb.OnResult(tag, delay)
+		}
+		emitMu.Unlock()
+	}
+
 	var wg sync.WaitGroup
 	for i := 0; i < concurrency; i++ {
 		wg.Add(1)
@@ -374,28 +439,28 @@ func StartProbe(
 				if probeCtx.Err() != nil {
 					return
 				}
-				rawCfg := targetConfigs[tag]
-				if rawCfg == nil {
-					if probeCtx.Err() == nil && cb != nil {
-						cb.OnResult(tag, -1)
-					}
+				rawEntry := targetConfigs[tag]
+				if rawEntry == nil {
+					emit(tag, -1)
 					continue
 				}
 
-				// Build each target outbound lazily inside its worker so probing begins
-				// immediately on 500+ node configs and cancelled sweeps skip unprobed tail nodes.
+				// Decode and build each target outbound lazily inside its worker so probing
+				// begins immediately on 500+ node configs, malformed streamSettings stay
+				// isolated to one tag, and cancelled sweeps skip unprobed tail nodes.
+				rawCfg, err := rawEntry.decode()
+				if err != nil {
+					emit(tag, -1)
+					continue
+				}
 				obCfg, err := rawCfg.Build()
 				if err != nil {
-					if probeCtx.Err() == nil && cb != nil {
-						cb.OnResult(tag, -1)
-					}
+					emit(tag, -1)
 					continue
 				}
 				if needsProbeSenderRewrite(rawCfg, supportTagMap) {
 					if err := prepareProbeOutboundConfig(obCfg, supportTagMap); err != nil {
-						if probeCtx.Err() == nil && cb != nil {
-							cb.OnResult(tag, -1)
-						}
+						emit(tag, -1)
 						continue
 					}
 				}
@@ -405,24 +470,18 @@ func StartProbe(
 
 				rawObj, err := core.CreateObject(host, obCfg)
 				if err != nil {
-					if probeCtx.Err() == nil && cb != nil {
-						cb.OnResult(tag, -1)
-					}
+					emit(tag, -1)
 					continue
 				}
 				h, ok := rawObj.(outbound.Handler)
 				if !ok {
-					if probeCtx.Err() == nil && cb != nil {
-						cb.OnResult(tag, -1)
-					}
+					emit(tag, -1)
 					continue
 				}
 				isWireGuard := strings.EqualFold(rawCfg.Protocol, "wireguard")
 				if err := h.Start(); err != nil {
 					closeProbeHandler(h, isWireGuard, probeCtx.Err() != nil)
-					if probeCtx.Err() == nil && cb != nil {
-						cb.OnResult(tag, -1)
-					}
+					emit(tag, -1)
 					continue
 				}
 				if probeCtx.Err() != nil {
@@ -434,9 +493,7 @@ func StartProbe(
 				delay := measureHandler(probeCtx, h, tag, reqTemplate, timeout, muxEnabled)
 				closeProbeHandler(h, isWireGuard, probeCtx.Err() != nil)
 
-				if probeCtx.Err() == nil && cb != nil {
-					cb.OnResult(tag, int(delay))
-				}
+				emit(tag, int(delay))
 			}
 		}()
 	}

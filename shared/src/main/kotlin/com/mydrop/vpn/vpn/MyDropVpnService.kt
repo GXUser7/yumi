@@ -742,6 +742,7 @@ class MyDropVpnService : VpnService() {
         var shouldOpenApp = false
         tunnelLock.withLock {
             if (request != connectRequests.get()) return@withLock
+            runCatching { (application as? MyDropApplication)?.container?.tunnelLauncher?.clearPendingContinuation() }
             when (reason) {
                 PendingConnectAbort.NeedsConsent -> {
                     logs.warn(
@@ -864,6 +865,7 @@ class MyDropVpnService : VpnService() {
         tunMtu = null
         tunLockdownEnabled = null
         tunUidPolicy = null
+        runCatching { (application as? MyDropApplication)?.container?.tunnelLauncher?.clearPendingContinuation() }
 
         carriedUploadBytes = 0
         carriedDownloadBytes = 0
@@ -1015,6 +1017,7 @@ class MyDropVpnService : VpnService() {
                     startWakeMonitor()
                     synchronized(wakeRecovery) { wakeRecovery.onCoreReset(SystemClock.elapsedRealtime()) }
                     _state.value = VpnState.Connected(nodeId, sessionStartedAtMillis)
+                    runCatching { (application as? MyDropApplication)?.container?.tunnelLauncher?.launchPendingContinuation() }
                     logs.info(
                         if (reloading) R.string.log_tunnel_switched else R.string.log_tunnel_up,
                         nodeName,
@@ -1116,6 +1119,7 @@ class MyDropVpnService : VpnService() {
         tunMtu = null
         tunLockdownEnabled = null
         tunUidPolicy = null
+        runCatching { (application as? MyDropApplication)?.container?.tunnelLauncher?.clearPendingContinuation() }
 
         carriedUploadBytes = 0
         carriedDownloadBytes = 0

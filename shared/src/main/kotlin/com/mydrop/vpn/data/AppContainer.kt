@@ -283,6 +283,7 @@ class AppContainer(context: Context) {
         configs = tunnelConfigs,
         logs = logs,
         settings = settings,
+        onStartAborted = { tunnelLauncher.clearPendingContinuation() },
     )
 
     /**
@@ -331,6 +332,16 @@ class AppContainer(context: Context) {
     }
 
     /**
+     * Single-flight ping sweep coordinator shared by phone UI, TV UI, remote host, and post-connect
+     * auto-select background continuations so manual pings and background sweeps never overlap and
+     * every screen reflects the same live `pingingNodeIds` spinners.
+     */
+    val pingCoordinator: FilteredPingCoordinator = FilteredPingCoordinator.batched(
+        scope = applicationScope,
+        recordLatencies = ::recordSurvivingLatencies,
+    )
+
+    /**
      * Shared by every entry point that can raise the tunnel: the UI, the Quick Settings tile,
      * the boot receiver and the service's own restart path.
      */
@@ -342,6 +353,7 @@ class AppContainer(context: Context) {
         logs = logs,
         strings = strings,
         rulesChangeFor = { node -> tunnelConfigs.rulesChangeFor(node) },
+        onContinueSweep = ::continueAutoSelectSweep,
     )
 
     val subscriptionRefresher = SubscriptionRefresher(
@@ -369,6 +381,7 @@ class AppContainer(context: Context) {
         latencyTester = latencyTester,
         subscriptionRefresher = subscriptionRefresher,
         installedApps = installedApps,
+        pingCoordinator = pingCoordinator,
     )
 
     /**
@@ -434,14 +447,17 @@ class AppContainer(context: Context) {
         scope = applicationScope,
     )
 
-    /** Re-reads server lists on the cadence chosen in settings, and once on opening a set. */
+    /** Re-reads server lists on the cadence chosen in settings, and immediately on app start when enabled. */
     val subscriptionScheduler = SubscriptionScheduler(
         profiles = profiles,
         settings = settings,
         refresher = subscriptionRefresher,
         logs = logs,
         scope = applicationScope,
-        refreshOnStart = isTelevision,
+        // Both phone and TV default AppSettings.subscriptionUpdateOnStart to true and expose an
+        // explicit toggle for it, so honoring settings rather than hardcoding TV avoids ignoring
+        // the user's switch.
+        refreshOnStart = false,
         shouldRunBackgroundTick = {
             isTelevision || tunnel.state.value.isActive || appForegroundCount.get() > 0
         },
@@ -466,6 +482,32 @@ class AppContainer(context: Context) {
         alerts = alerts,
         scope = applicationScope,
     )
+
+    private fun recordSurvivingLatencies(results: List<com.mydrop.vpn.core.model.LatencyResult>) {
+        if (results.isEmpty()) return
+        val currentIds = profiles.allNodes.mapTo(HashSet()) { it.id }
+        val surviving = results.filter { it.nodeId in currentIds }
+        if (surviving.isNotEmpty()) {
+            profiles.recordLatencies(surviving)
+        }
+    }
+
+    private fun continueAutoSelectSweep(remaining: List<com.mydrop.vpn.core.model.ProxyNode>) {
+        if (remaining.isEmpty()) return
+        if (tunnel.isReal && tunnel.state.value !is VpnState.Connected) return
+        pingCoordinator.ping(
+            nodes = remaining,
+            mode = settings.value.pingMode,
+            measure = { targetNodes, mode, onResult ->
+                // Re-filter against current profiles in case a subscription refresh retired nodes
+                // between wave 1 and VpnState.Connected.
+                val liveIds = profiles.nodes.mapTo(HashSet()) { it.id }
+                val targets = targetNodes.filter { it.id in liveIds }
+                if (targets.isEmpty()) return@ping emptyList()
+                latencyTester.measureAll(targets, mode, onResult)
+            },
+        )
+    }
 
     private companion object {
         /** Members past this buy nothing: the app only ever chooses from the lists above. */

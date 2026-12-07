@@ -876,8 +876,14 @@ fun TvSettingsScreen(
                 }
             }
             item {
-                ToggleSetting(stringResource(R.string.tv_auto_subscriptions), settings.subscriptionAutoUpdate) {
-                    onUpdateSettings { s -> s.copy(subscriptionAutoUpdate = !s.subscriptionAutoUpdate) }
+                ToggleSetting(
+                    stringResource(R.string.tv_auto_subscriptions),
+                    if (advanced) settings.subscriptionAutoUpdate else settings.simpleAutoUpdateEnabled,
+                ) {
+                    onUpdateSettings { s ->
+                        if (advanced) s.copy(subscriptionAutoUpdate = !s.subscriptionAutoUpdate)
+                        else s.withSimpleAutoUpdate(!s.simpleAutoUpdateEnabled)
+                    }
                 }
             }
             if (advanced) {

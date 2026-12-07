@@ -19,7 +19,6 @@ import com.mydrop.vpn.core.model.UpdateState
 import com.mydrop.vpn.core.model.VpnState
 import com.mydrop.vpn.data.AppContainer
 import com.mydrop.vpn.data.ConnectOutcome
-import com.mydrop.vpn.data.FilteredPingCoordinator
 import com.mydrop.vpn.pairing.PairingReceiver
 import com.mydrop.vpn.pairing.PairingReceiverState
 import com.mydrop.vpn.pairing.PairingResult
@@ -58,10 +57,7 @@ class TvViewModel(
     private val _permissionRequests = MutableSharedFlow<Intent>(extraBufferCapacity = 1)
     val permissionRequests = _permissionRequests.asSharedFlow()
     private var pendingConnectNodeId: String? = null
-    private val pingCoordinator = FilteredPingCoordinator.batched(
-        scope = viewModelScope,
-        recordLatencies = container.profiles::recordLatencies,
-    )
+    private val pingCoordinator = container.pingCoordinator
     private var pingJob: Job? = null
 
     val pingingNodeIds: StateFlow<Set<String>> = pingCoordinator.pingingNodeIds
@@ -273,9 +269,12 @@ class TvViewModel(
         )
     }
 
+    fun onAppOpened() = container.subscriptionScheduler.onAppOpened()
+
     fun cancelPing() {
         pingJob?.cancel()
         pingJob = null
+        pingCoordinator.cancel()
     }
 
     /* ── Speed test ──────────────────────────────────────────────────────────────────────── */

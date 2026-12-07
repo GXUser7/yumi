@@ -56,12 +56,18 @@ class TunnelLauncherFilterTest {
         override fun plural(id: Int, count: Int): String = "$count"
     }
 
-    private class RecordingTunnelController : TunnelController {
-        override val state: StateFlow<VpnState> = MutableStateFlow(VpnState.Disconnected)
+    private class RecordingTunnelController(
+        var consentIntent: android.content.Intent? = null,
+        override val isReal: Boolean = false,
+        initialState: VpnState = VpnState.Disconnected,
+    ) : TunnelController {
+        val mutableState = MutableStateFlow(initialState)
+        override val state: StateFlow<VpnState> = mutableState
         override val traffic: StateFlow<TrafficStats> = MutableStateFlow(TrafficStats.Zero)
-        override val isReal: Boolean = false
 
         val connectedNow = mutableListOf<Pair<ProxyNode, String>>()
+
+        override fun permissionIntent(): android.content.Intent? = consentIntent
 
         override fun connect(node: ProxyNode, reason: String) {
             connectedNow += node to reason
@@ -87,6 +93,10 @@ class TunnelLauncherFilterTest {
         latencyTester: LatencyTester = LatencyTester(timeoutProvider = { 500 }),
         sweepBudgetMillis: Long = TunnelLauncher.SWEEP_BUDGET_MILLIS,
         needsConsent: () -> Boolean = { false },
+        consentIntent: android.content.Intent? = null,
+        isRealTunnel: Boolean = false,
+        initialTunnelState: VpnState = VpnState.Disconnected,
+        onContinueSweep: ((List<ProxyNode>) -> Unit)? = null,
         block: suspend (Harness) -> Unit,
     ) {
         val dir = folder.newFolder()
@@ -95,7 +105,11 @@ class TunnelLauncherFilterTest {
             val strings = TestStrings()
             val profiles = ProfileRepository(dir, scope)
             val settings = SettingsRepository(dir, scope)
-            val tunnel = RecordingTunnelController()
+            val tunnel = RecordingTunnelController(
+                consentIntent = consentIntent,
+                isReal = isRealTunnel,
+                initialState = initialTunnelState,
+            )
             val logs = LogRepository(strings)
             val launcher = TunnelLauncher(
                 profiles = profiles,
@@ -106,6 +120,7 @@ class TunnelLauncherFilterTest {
                 strings = strings,
                 sweepBudgetMillis = sweepBudgetMillis,
                 needsConsent = needsConsent,
+                onContinueSweep = onContinueSweep,
             )
             runBlocking {
                 block(Harness(profiles, settings, tunnel, logs, launcher, scope))
@@ -683,5 +698,276 @@ class TunnelLauncherFilterTest {
         assertEquals(3, calls.get())
         assertEquals("203.0.113.1", selected.server)
         assertEquals(listOf("203.0.113.1", "203.0.113.2", "203.0.113.3"), group.map { it.server })
+    }
+
+    @Test
+    fun `budgeted autoSelectFastest sweep streams partial results live and completes remaining filtered servers in background`() {
+        val waveCalls = AtomicInteger(0)
+        val liveFlushObserved = AtomicBoolean(false)
+        lateinit var profilesRef: ProfileRepository
+        val continuationDone = CompletableDeferred<Unit>()
+        val continuedIds = mutableListOf<String>()
+        var continuationJob: kotlinx.coroutines.Job? = null
+        lateinit var coordinator: FilteredPingCoordinator
+        lateinit var tester: LatencyTester
+
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            val wave = waveCalls.incrementAndGet()
+            if (wave == 1) {
+                // Wave 1: 10 fast alive + 5 fast-failing dead arrive quickly; remaining 25 stall past budget.
+                for (i in 0 until 10) {
+                    onResult(probedNodes[i].id, 30 + (10 - i) * 5) // index 9 is fastest (35ms)
+                }
+                for (i in 10 until 15) {
+                    onResult(probedNodes[i].id, null)
+                }
+                // Wait past SWEEP_FLUSH_INTERVAL_MILLIS (200ms) so live periodic flush commits before budget timeout.
+                delay(280L)
+                if (profilesRef.state.value.latencies.containsKey(probedNodes[9].id)) {
+                    liveFlushObserved.set(true)
+                }
+                delay(30_000L)
+            } else {
+                // Background continuation: finish all remaining 25 (mix of alive and failed).
+                probedNodes.forEachIndexed { idx, candidate ->
+                    val ms = if (idx % 3 == 0) null else 70 + idx
+                    onResult(candidate.id, ms)
+                }
+            }
+        }
+        tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = {
+                AppSettings(
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                )
+            },
+        )
+
+        withHarness(
+            latencyTester = tester,
+            sweepBudgetMillis = 450L,
+            onContinueSweep = { remaining ->
+                continuedIds += remaining.map { it.id }
+                continuationJob = coordinator.ping(
+                    nodes = remaining,
+                    mode = PingMode.UrlTest,
+                    measure = { targets, mode, onResult -> tester.measureAll(targets, mode, onResult) },
+                    onComplete = { continuationDone.complete(Unit) },
+                )
+            },
+        ) { h ->
+            profilesRef = h.profiles
+            coordinator = FilteredPingCoordinator.batched(
+                scope = h.scope,
+                recordLatencies = h.profiles::recordLatencies,
+                batchWindowMillis = 20L,
+            )
+
+            val allowed = (1..40).map { i -> node("de-$i", "${WorldMap.flagOf("DE")} Berlin $i") }
+            val excluded = (1..10).map { i -> node("ru-$i", "${WorldMap.flagOf("RU")} Moscow $i") }
+            h.profiles.addNodes(allowed + excluded)
+            h.profiles.selectNode("de-1")
+            h.settings.update {
+                it.copy(
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                    serverFilterCountries = setOf("RU"),
+                    serverFilterCountryMode = CountryFilterMode.Exclude,
+                )
+            }
+
+            val outcome = h.launcher.connect()
+
+            assertTrue("Partial results should flush live before sweep budget expires", liveFlushObserved.get())
+            assertEquals(ConnectOutcome.Started(allowed[9]), outcome)
+            assertEquals("de-10", h.profiles.selectedNode()?.id)
+            assertEquals(listOf("de-10"), h.tunnel.connectedNow.map { it.first.id })
+
+            // Background continuation receives ONLY the 25 unmeasured allowed servers (never excluded RU or wave-1 15).
+            assertEquals(25, continuedIds.size)
+            assertTrue(continuedIds.none { it.startsWith("ru-") })
+            assertEquals((16..40).map { "de-$it" }, continuedIds)
+
+            withTimeout(5_000L) { continuationDone.await() }
+            continuationJob?.join()
+
+            // Every single allowed server now has a real status (latency or failed), zero blank middle rows.
+            val latencies = h.profiles.state.value.latencies
+            for (candidate in allowed) {
+                assertTrue(
+                    "Allowed server ${candidate.id} must have a measured status after background continuation",
+                    latencies.containsKey(candidate.id),
+                )
+            }
+            for (blocked in excluded) {
+                assertFalse(
+                    "Excluded server ${blocked.id} must never be probed",
+                    latencies.containsKey(blocked.id),
+                )
+            }
+            assertTrue(coordinator.pingingNodeIds.value.isEmpty())
+        }
+    }
+
+    @Test
+    fun `when all candidates complete inside wave 1 budget, background continuation is not triggered`() {
+        val continuationCalls = AtomicInteger(0)
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            probedNodes.forEachIndexed { idx, n -> onResult(n.id, 20 + idx) }
+        }
+        val tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+        )
+
+        withHarness(
+            latencyTester = tester,
+            sweepBudgetMillis = 2_000L,
+            onContinueSweep = { continuationCalls.incrementAndGet() },
+        ) { h ->
+            val nodes = (1..12).map { i -> node("n$i", "Server $i") }
+            h.profiles.addNodes(nodes)
+            h.settings.update {
+                it.copy(
+                    autoSelectFastest = true,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                )
+            }
+
+            val outcome = h.launcher.connect()
+
+            assertEquals(ConnectOutcome.Started(nodes[0]), outcome)
+            assertEquals(0, continuationCalls.get())
+            assertEquals(12, h.profiles.state.value.latencies.size)
+        }
+    }
+
+    @Test
+    fun `NeedsConsent clears pending continuation and ACTION_CONNECT launches it at most once via launchPendingContinuation`() {
+        val continuationBatches = mutableListOf<List<String>>()
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            onResult(probedNodes[0].id, 25)
+            delay(30_000L)
+        }
+        val tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+        )
+
+        // 1. NeedsConsent must NOT trigger continuation and must clear queued state.
+        withHarness(
+            latencyTester = tester,
+            sweepBudgetMillis = 150L,
+            consentIntent = android.content.Intent(),
+            onContinueSweep = { remaining -> continuationBatches += remaining.map { it.id } },
+        ) { h ->
+            val nodes = (1..5).map { i -> node("c$i", "Server $i") }
+            h.profiles.addNodes(nodes)
+            h.settings.update {
+                it.copy(autoSelectFastest = true, pingMode = PingMode.UrlTest, resolveServerAddress = false)
+            }
+
+            val outcome = h.launcher.connect()
+            assertTrue(outcome is ConnectOutcome.NeedsConsent)
+            assertTrue(continuationBatches.isEmpty())
+            h.launcher.launchPendingContinuation()
+            assertTrue(continuationBatches.isEmpty())
+        }
+
+        // 2. ACTION_CONNECT path: resolveNodeOutcome queues remainder; launchPendingContinuation consumes once.
+        withHarness(
+            latencyTester = tester,
+            sweepBudgetMillis = 150L,
+            onContinueSweep = { remaining -> continuationBatches += remaining.map { it.id } },
+        ) { h ->
+            val nodes = (1..5).map { i -> node("w$i", "Widget $i") }
+            h.profiles.addNodes(nodes)
+            h.settings.update {
+                it.copy(autoSelectFastest = true, pingMode = PingMode.UrlTest, resolveServerAddress = false)
+            }
+
+            val resolved = h.launcher.resolveNodeOutcome()
+            assertEquals(ResolveOutcome.Selected(nodes[0]), resolved)
+            assertTrue("Continuation must wait until service launches tunnel", continuationBatches.isEmpty())
+
+            h.launcher.launchPendingContinuation()
+            h.launcher.launchPendingContinuation()
+            assertEquals(listOf(listOf("w2", "w3", "w4", "w5")), continuationBatches)
+        }
+    }
+
+    @Test
+    fun `real tunnel retry from Failed waits for service Connected before launching continuation and connectTo or switchTo clears stale continuation`() {
+        val continuationBatches = mutableListOf<List<String>>()
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            onResult(probedNodes[0].id, 18)
+            delay(30_000L)
+        }
+        val tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+        )
+
+        // 1. Real tunnel retrying after VpnState.Failed: connect() must NOT consume continuation early.
+        withHarness(
+            latencyTester = tester,
+            sweepBudgetMillis = 150L,
+            isRealTunnel = true,
+            initialTunnelState = VpnState.Failed("old", "previous error"),
+            onContinueSweep = { remaining -> continuationBatches += remaining.map { it.id } },
+        ) { h ->
+            val nodes = (1..4).map { i -> node("r$i", "Real $i") }
+            h.profiles.addNodes(nodes)
+            h.settings.update {
+                it.copy(autoSelectFastest = true, pingMode = PingMode.UrlTest, resolveServerAddress = false)
+            }
+
+            val outcome = h.launcher.connect()
+            assertEquals(ConnectOutcome.Started(nodes[0]), outcome)
+            assertTrue(
+                "Real tunnel must defer continuation until MyDropVpnService reaches Connected",
+                continuationBatches.isEmpty(),
+            )
+
+            // Service reaches Connected and triggers launchPendingContinuation() once.
+            h.tunnel.mutableState.value = VpnState.Connected(nodes[0].id, 1_000L)
+            h.launcher.launchPendingContinuation()
+            h.launcher.launchPendingContinuation()
+            assertEquals(listOf(listOf("r2", "r3", "r4")), continuationBatches)
+        }
+
+        continuationBatches.clear()
+
+        // 2. Manual connectTo() and switchTo() must clear any stale queued continuation.
+        withHarness(
+            latencyTester = tester,
+            sweepBudgetMillis = 150L,
+            isRealTunnel = true,
+            onContinueSweep = { remaining -> continuationBatches += remaining.map { it.id } },
+        ) { h ->
+            val nodes = (1..4).map { i -> node("s$i", "Switch $i") }
+            h.profiles.addNodes(nodes)
+            h.settings.update {
+                it.copy(autoSelectFastest = true, pingMode = PingMode.UrlTest, resolveServerAddress = false)
+            }
+
+            h.launcher.connect()
+            h.launcher.connectTo(nodes[1], "manual tap")
+            h.launcher.launchPendingContinuation()
+            assertTrue("connectTo must clear stale pending continuation", continuationBatches.isEmpty())
+
+            h.profiles.clearLatencies()
+            h.launcher.connect()
+            h.launcher.switchTo(nodes[2], reloadConfig = true)
+            h.launcher.launchPendingContinuation()
+            assertTrue("switchTo must clear stale pending continuation", continuationBatches.isEmpty())
+        }
     }
 }

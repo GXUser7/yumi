@@ -46,6 +46,7 @@ class TvActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         builtWithLanguage = (application as MyDropApplication).container.settings.value.language
+        if (savedInstanceState == null) viewModel.onAppOpened()
         requestNotifications()
 
         setContent {

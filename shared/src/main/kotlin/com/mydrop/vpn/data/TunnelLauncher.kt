@@ -6,6 +6,13 @@ import com.mydrop.vpn.core.model.LatencyResult
 import com.mydrop.vpn.core.model.PingMode
 import com.mydrop.vpn.core.model.ProxyNode
 import com.mydrop.vpn.core.model.ServerFilter
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -68,7 +75,30 @@ class TunnelLauncher(
     private val sweepBudgetMillis: Long = SWEEP_BUDGET_MILLIS,
     /** Synchronous consent check for [preflightConnect]; defaults to [TunnelController.permissionIntent]. */
     private val needsConsent: () -> Boolean = { tunnel.permissionIntent() != null },
+    /**
+     * Triggered after a tunnel starts when the budgeted pre-connect auto-select sweep timed out
+     * with filtered candidates still unmeasured, so the remaining servers finish measuring in the
+     * background without leaving blank rows.
+     */
+    private val onContinueSweep: ((List<ProxyNode>) -> Unit)? = null,
 ) {
+    private val pendingContinuation = AtomicReference<List<ProxyNode>>(emptyList())
+
+    /**
+     * Atomically consumes any filtered candidates left unmeasured by the latest budgeted
+     * auto-select sweep and hands them to [onContinueSweep]. At-most-once across both
+     * [connect] and `MyDropVpnService`'s `ACTION_CONNECT` path.
+     */
+    fun launchPendingContinuation() {
+        val remaining = pendingContinuation.getAndSet(emptyList())
+        if (remaining.isEmpty()) return
+        onContinueSweep?.invoke(remaining)
+    }
+
+    /** Discards any queued post-connect sweep continuation (e.g. on disconnect, abort, or consent denial). */
+    fun clearPendingContinuation() {
+        pendingContinuation.set(emptyList())
+    }
 
     /**
      * Synchronous precondition check for callers that must invoke `startForegroundService()`
@@ -91,23 +121,40 @@ class TunnelLauncher(
     suspend fun connect(): ConnectOutcome {
         val node = when (val resolved = resolveNodeOutcome()) {
             is ResolveOutcome.Selected -> resolved.node
-            ResolveOutcome.NoServers ->
+            ResolveOutcome.NoServers -> {
+                clearPendingContinuation()
                 return ConnectOutcome.Rejected(strings.get(R.string.error_no_server_selected))
-            ResolveOutcome.NoFilteredServers ->
+            }
+            ResolveOutcome.NoFilteredServers -> {
+                clearPendingContinuation()
                 return ConnectOutcome.Rejected(strings.get(R.string.error_no_filtered_servers))
+            }
         }
 
-        tunnel.permissionIntent()?.let { return ConnectOutcome.NeedsConsent(it) }
+        tunnel.permissionIntent()?.let {
+            clearPendingContinuation()
+            return ConnectOutcome.NeedsConsent(it)
+        }
 
         // Awaited, not fired off. This is the path the boot receiver and the Quick Settings tile
         // take, and the receiver's permission to start a foreground service lasts only as long as
         // this call does — see TunnelController.connectNow.
         tunnel.connectNow(node, "launcher.connect")
+        // On real Android tunnels, MyDropVpnService.startTunnel() calls launchPendingContinuation()
+        // immediately after transitioning to VpnState.Connected so we never race a stale Failed or
+        // previous Connected state before onStartCommand runs. Non-real controllers (tests /
+        // SimulatedTunnelController) have no MyDropVpnService and launch immediately here.
+        if (!tunnel.isReal) {
+            launchPendingContinuation()
+        }
         return ConnectOutcome.Started(node)
     }
 
     /** Connects to a server the caller has already chosen, e.g. a tap in the server list. */
-    fun connectTo(node: ProxyNode, reason: String = "connectTo") = tunnel.connect(node, reason)
+    fun connectTo(node: ProxyNode, reason: String = "connectTo") {
+        clearPendingContinuation()
+        tunnel.connect(node, reason)
+    }
 
     /**
      * Moves the tunnel onto [node] and records it as the selection, so the server list, the
@@ -123,6 +170,7 @@ class TunnelLauncher(
      * every connection they had open.
      */
     fun switchTo(node: ProxyNode, reloadConfig: Boolean = false) {
+        clearPendingContinuation()
         profiles.selectNode(node.id)
         // A pointer swap moves the tunnel between servers the running core already holds. It
         // cannot deliver anything else — and the resolver is not a server, it is baked into the
@@ -153,7 +201,10 @@ class TunnelLauncher(
         tunnel.connect(node, reason)
     }
 
-    fun disconnect() = tunnel.disconnect()
+    fun disconnect() {
+        clearPendingContinuation()
+        tunnel.disconnect()
+    }
 
     /** Servers from enabled subscriptions that pass the current protocol and country filters. */
     fun filteredNodes(): List<ProxyNode> = ServerFilter.filterNodes(profiles.nodes, settings.value)
@@ -169,6 +220,7 @@ class TunnelLauncher(
 
     /** Resolves the server to dial, distinguishing an empty profile from an empty filter match. */
     suspend fun resolveNodeOutcome(): ResolveOutcome {
+        clearPendingContinuation()
         val nodes = profiles.nodes
         if (nodes.isEmpty()) return ResolveOutcome.NoServers
 
@@ -197,7 +249,8 @@ class TunnelLauncher(
             // Measuring is worth a few seconds here and nowhere else: this is the one moment the
             // user is already waiting for a tunnel, and picking "the fastest" off numbers from
             // last week is how the setting stops meaning anything.
-            sweep(prioritizeSweepOrder(activeCandidates, activeChosen))
+            val ordered = prioritizeSweepOrder(activeCandidates, activeChosen)
+            val measuredIds = sweep(ordered)
 
             // A startup subscription refresh (SubscriptionScheduler) may replace the server list
             // while the sweep is running. Re-reading the current filtered candidates keeps us from
@@ -211,6 +264,13 @@ class TunnelLauncher(
             }
             activeCandidates = refreshedCandidates
             activeChosen = profiles.selectedNode() ?: refreshedNodes.first()
+            // Queue every remaining unmeasured filtered candidate so after the tunnel connects
+            // they finish measuring in the background instead of sitting permanently blank.
+            val activeIdSet = activeCandidates.mapTo(HashSet(activeCandidates.size * 2)) { it.id }
+            val orderedIds = ordered.mapTo(HashSet(ordered.size * 2)) { it.id }
+            val remaining = ordered.filter { it.id in activeIdSet && it.id !in measuredIds } +
+                activeCandidates.filter { it.id !in orderedIds && it.id !in measuredIds }
+            pendingContinuation.set(remaining)
             fastestNode(activeCandidates)
         }
 
@@ -279,28 +339,21 @@ class TunnelLauncher(
     }
 
     /**
-     * Measures the list, buffering results as they land and committing them atomically before
-     * returning — even when [sweepBudgetMillis] cuts the sweep short or the caller cancels.
-     *
-     * Recording in one batch avoids hundreds of `ProfileState` copies and disk saves on a
-     * 500-server subscription, while flushing synchronously in `finally` guarantees every partial
-     * result received before timeout is immediately visible to [fastestNode].
+     * Measures [nodes] within [sweepBudgetMillis], flushing partial results live every
+     * [SWEEP_FLUSH_INTERVAL_MILLIS] and synchronously in `finally` — even on budget timeout or
+     * external cancellation — so UI rows update immediately and [fastestNode] sees every completed
+     * probe before returning the set of measured node IDs.
      */
-    private suspend fun sweep(nodes: List<ProxyNode>) {
+    private suspend fun sweep(nodes: List<ProxyNode>): Set<String> {
         logs.info(R.string.log_autoselect_measuring, nodes.size)
-        val lock = Any()
-        val collected = LinkedHashMap<String, LatencyResult>()
-        try {
-            withTimeoutOrNull(sweepBudgetMillis) {
-                latencyTester.measureAll(nodes, settings.value.pingMode) { result ->
-                    synchronized(lock) {
-                        collected[result.nodeId] = result
-                    }
-                }
-            }
-        } finally {
-            val batch = synchronized(lock) {
-                collected.values.toList().also { collected.clear() }
+        val measuredIds = ConcurrentHashMap.newKeySet<String>(nodes.size)
+        val pendingFlush = ConcurrentLinkedQueue<LatencyResult>()
+
+        fun flushPending() {
+            val batch = ArrayList<LatencyResult>()
+            while (true) {
+                val next = pendingFlush.poll() ?: break
+                batch.add(next)
             }
             if (batch.isNotEmpty()) {
                 // Drop measurements for nodes retired by a concurrent subscription refresh so
@@ -312,6 +365,30 @@ class TunnelLauncher(
                 }
             }
         }
+
+        try {
+            withTimeoutOrNull(sweepBudgetMillis) {
+                coroutineScope {
+                    val writer = launch {
+                        while (isActive) {
+                            delay(SWEEP_FLUSH_INTERVAL_MILLIS)
+                            flushPending()
+                        }
+                    }
+                    try {
+                        latencyTester.measureAll(nodes, settings.value.pingMode) { result ->
+                            measuredIds.add(result.nodeId)
+                            pendingFlush.add(result)
+                        }
+                    } finally {
+                        writer.cancel()
+                    }
+                }
+            }
+        } finally {
+            flushPending()
+        }
+        return measuredIds
     }
 
     companion object {
@@ -319,6 +396,8 @@ class TunnelLauncher(
         const val FRESH_WINDOW_MILLIS = 30 * 60 * 1000L
 
         const val SWEEP_BUDGET_MILLIS = 6_000L
+
+        internal const val SWEEP_FLUSH_INTERVAL_MILLIS = 200L
 
         internal const val REASON_CONFIG_RELOAD = "config reload"
         internal const val REASON_PROVIDER_RULES = "provider rules differ"

@@ -48,6 +48,11 @@ class FilteredPingCoordinator private constructor(
     val isRunning: Boolean
         get() = activeJob?.isActive == true
 
+    /** Cancels any active ping sweep (manual or post-connect background continuation). */
+    fun cancel() {
+        synchronized(lock) { activeJob }?.cancel()
+    }
+
     fun ping(
         nodes: List<ProxyNode>,
         mode: PingMode,

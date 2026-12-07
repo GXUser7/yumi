@@ -72,6 +72,10 @@ class RemoteHost(
     private val latencyTester: LatencyTester,
     private val subscriptionRefresher: SubscriptionRefresher,
     private val installedApps: InstalledApps? = null,
+    private val pingCoordinator: FilteredPingCoordinator = FilteredPingCoordinator.batched(
+        scope = scope,
+        recordLatencies = profiles::recordLatencies,
+    ),
 ) {
     /**
      * Android will not raise a tunnel until the owner of the device has agreed to it in a system
@@ -84,10 +88,6 @@ class RemoteHost(
     private val _needsConsent = MutableStateFlow(false)
     private val _notice = MutableStateFlow("")
 
-    private val pingCoordinator = FilteredPingCoordinator.batched(
-        scope = scope,
-        recordLatencies = profiles::recordLatencies,
-    )
     private val singlePingingNodeIds = MutableStateFlow<Set<String>>(emptySet())
     private val pingingNodeIds: StateFlow<Set<String>> = combine(
         pingCoordinator.pingingNodeIds,

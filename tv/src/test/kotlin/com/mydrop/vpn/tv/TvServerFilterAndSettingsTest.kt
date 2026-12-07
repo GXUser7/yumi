@@ -276,4 +276,39 @@ class TvServerFilterAndSettingsTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `FilteredPingCoordinator cancel stops active continuation sweep and clears pingingNodeIds`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            try {
+                val coordinator = FilteredPingCoordinator.batched(
+                    scope = scope,
+                    recordLatencies = {},
+                )
+                val started = CompletableDeferred<Unit>()
+                val hold = CompletableDeferred<Unit>()
+                val job = coordinator.ping(
+                    nodes = listOf(node("tv-1", "🇩🇪 1"), node("tv-2", "🇳🇱 2")),
+                    mode = PingMode.Tcp,
+                    measure = { _, _, _ ->
+                        started.complete(Unit)
+                        hold.await()
+                        emptyList()
+                    },
+                )
+                assertNotNull(job)
+                started.await()
+                assertTrue(coordinator.isRunning)
+                assertEquals(setOf("tv-1", "tv-2"), coordinator.pingingNodeIds.value)
+
+                coordinator.cancel()
+                job!!.join()
+
+                assertFalse(coordinator.isRunning)
+                assertTrue(coordinator.pingingNodeIds.value.isEmpty())
+            } finally {
+                scope.cancel()
+            }
+        }
 }

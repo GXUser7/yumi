@@ -41,7 +41,6 @@ import com.mydrop.vpn.core.parse.ProxyUriParser
 import com.mydrop.vpn.data.AppContainer
 import com.mydrop.vpn.data.BillingResult
 import com.mydrop.vpn.data.ConnectionLog
-import com.mydrop.vpn.data.FilteredPingCoordinator
 import com.mydrop.vpn.data.GeoAssetStore
 import com.mydrop.vpn.data.Ipv6Guard
 import com.mydrop.vpn.data.ConnectOutcome
@@ -277,10 +276,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     private val uiNodesCache = VisibleNodesCache()
     private val serversNodesCache = VisibleNodesCache()
     private val serverQuery = MutableStateFlow("")
-    private val pingCoordinator = FilteredPingCoordinator.batched(
-        scope = viewModelScope,
-        recordLatencies = container.profiles::recordLatencies,
-    )
+    private val pingCoordinator = container.pingCoordinator
     private val transientState = combine(
         transient,
         container.subscriptionRefresher.running,
@@ -701,6 +697,12 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
             },
             onComplete = { emit(R.string.message_latency_done) },
         )
+    }
+
+    fun cancelPing() {
+        pingAllJob?.cancel()
+        pingAllJob = null
+        pingCoordinator.cancel()
     }
 
     fun selectFastest() {

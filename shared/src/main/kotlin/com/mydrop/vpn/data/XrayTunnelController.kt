@@ -38,6 +38,7 @@ class XrayTunnelController(
     private val configs: TunnelConfigBuilder,
     private val logs: LogRepository,
     private val settings: SettingsRepository? = null,
+    private val onStartAborted: () -> Unit = {},
 ) : TunnelController {
 
     override val state: StateFlow<VpnState> = MyDropVpnService.state
@@ -83,18 +84,29 @@ class XrayTunnelController(
     private suspend fun connectInternal(node: ProxyNode, reason: String, requestGeneration: Long) {
         val requiresActive = reason in ACTIVE_ONLY_REASONS
         buildLock.withLock {
-            if (requestGeneration != disconnectGeneration.get()) return
-            if (requiresActive && !state.value.isActive) {
-                logs.trace(TAG, "skipping $reason -> ${node.name}: tunnel no longer active")
+            if (requestGeneration != disconnectGeneration.get()) {
+                onStartAborted()
                 return
             }
-            val document = configs.build(node) ?: return
+            if (requiresActive && !state.value.isActive) {
+                logs.trace(TAG, "skipping $reason -> ${node.name}: tunnel no longer active")
+                onStartAborted()
+                return
+            }
+            val document = configs.build(node) ?: run {
+                onStartAborted()
+                return
+            }
             // Re-check after potentially blocking DoH resolution in configs.build(): if the
             // tunnel stopped or failed while building, calling startForegroundService() from a
             // background coroutine would throw ForegroundServiceStartNotAllowedException.
-            if (requestGeneration != disconnectGeneration.get()) return
+            if (requestGeneration != disconnectGeneration.get()) {
+                onStartAborted()
+                return
+            }
             if (requiresActive && !state.value.isActive) {
                 logs.trace(TAG, "skipping $reason -> ${node.name} after build: tunnel no longer active")
+                onStartAborted()
                 return
             }
             logs.trace(TAG, "connect requested by $reason -> ${node.name}")
@@ -106,6 +118,7 @@ class XrayTunnelController(
                 node.id,
                 node.name,
             ).onFailure { error ->
+                onStartAborted()
                 val message = error.message ?: error::class.simpleName ?: "Foreground service refused"
                 logs.error(R.string.log_start_failed, message)
             }

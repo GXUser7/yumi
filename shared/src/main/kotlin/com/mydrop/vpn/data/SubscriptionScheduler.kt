@@ -47,6 +47,8 @@ class SubscriptionScheduler(
      * existing callers and unit tests stay compatible.
      */
     private val shouldRunBackgroundTick: () -> Boolean = { true },
+    /** Clock source for due-checks and in-process startup deduplication. Overridable in tests. */
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
 
     /**
@@ -128,21 +130,22 @@ class SubscriptionScheduler(
                     ?.lastUpdatedEpochMillis != before
                 val previousFailures = attempts[subscription.id]?.failures ?: 0
                 attempts[subscription.id] = Attempt(
-                    atMillis = System.currentTimeMillis(),
+                    atMillis = clock(),
                     failures = if (succeeded) 0 else previousFailures + 1,
                 )
             }
     }
 
     private fun Subscription.isDue(intervalMinutes: Int, startup: Boolean = false): Boolean {
-        val now = System.currentTimeMillis()
-        // Opening the app overrides the interval, but not the floor. Without one, a set that
-        // crash-loops, or a user closing and reopening the app while a subscription refuses to
-        // load, would fetch as fast as the process can restart.
+        val now = clock()
+        // Explicit app start refreshes immediately regardless of persisted `lastUpdatedEpochMillis`
+        // so opening the app always updates to "just now" instead of staying stuck behind a
+        // multi-minute floor. Only deduplicate rapid triggers inside the same process (such as
+        // AppContainer.init calling start() milliseconds before Activity.onCreate calls
+        // onAppOpened()).
         if (startup) {
-            val lastAttemptAt = attempts[id]?.atMillis ?: 0L
-            return now - (lastUpdatedEpochMillis ?: 0L) >= STARTUP_FLOOR_MILLIS &&
-                now - lastAttemptAt >= STARTUP_FLOOR_MILLIS
+            val lastAttemptAt = attempts[id]?.atMillis ?: return true
+            return now - lastAttemptAt >= STARTUP_DEDUPE_MILLIS
         }
         // A subscription that has never answered has no timestamp to count from. Treating it as
         // due keeps a first fetch that failed from waiting out the whole interval, and the
@@ -170,9 +173,9 @@ class SubscriptionScheduler(
                 .coerceAtMost(MAX_RETRY_COOLDOWN_MILLIS)
         }
 
-    private companion object {
+    internal companion object {
         const val TICK_MILLIS = 60_000L
-        const val STARTUP_FLOOR_MILLIS = 2 * 60_000L
+        const val STARTUP_DEDUPE_MILLIS = 15_000L
         const val RETRY_COOLDOWN_MILLIS = 10 * 60_000L
         const val MAX_RETRY_COOLDOWN_MILLIS = 60 * 60_000L
         const val MAX_BACKOFF_DOUBLINGS = 3

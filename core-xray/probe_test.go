@@ -1322,3 +1322,293 @@ func BenchmarkStartProbe500Outbounds(b *testing.B) {
 type noopProbeCallback struct{}
 
 func (*noopProbeCallback) OnResult(string, int) {}
+
+func TestStartProbeIsolatesMalformedStreamSettings(t *testing.T) {
+	_ = Stop()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	probeURL := srv.URL + "/generate_204"
+
+	vlessPort := freeTCPPort(t)
+	vlessUUID := "66666666-7777-8888-9999-aaaaaaaaaaaa"
+	serverCfg := fmt.Sprintf(`{
+		"log": {"loglevel": "none"},
+		"inbounds": [{
+			"tag": "in-vless",
+			"listen": "127.0.0.1",
+			"port": %d,
+			"protocol": "vless",
+			"settings": {
+				"clients": [{"id": "%s"}],
+				"decryption": "none"
+			}
+		}],
+		"outbounds": [{
+			"tag": "direct",
+			"protocol": "freedom",
+			"settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
+		}]
+	}`, vlessPort, vlessUUID)
+	startXrayTestServer(t, serverCfg)
+
+	validOutbound := func(tag string) map[string]any {
+		return map[string]any{
+			"tag":      tag,
+			"protocol": "vless",
+			"settings": map[string]any{
+				"vnext": []any{map[string]any{
+					"address": "127.0.0.1",
+					"port":    vlessPort,
+					"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+				}},
+			},
+		}
+	}
+
+	probeDoc := map[string]any{
+		"outbounds": []any{
+			validOutbound("proxy-ok-1"),
+			// Invalid streamSettings JSON type (security must be string): previously broke
+			// json.Unmarshal of the entire outbounds slice before any worker started.
+			map[string]any{
+				"tag":      "proxy-bad-stream-json",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    vlessPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+				"streamSettings": map[string]any{
+					"security": 12345,
+				},
+			},
+			// Invalid xhttp extra field type that fails Build().
+			map[string]any{
+				"tag":      "proxy-bad-xhttp-extra",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{map[string]any{
+						"address": "127.0.0.1",
+						"port":    vlessPort,
+						"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+					}},
+				},
+				"streamSettings": map[string]any{
+					"network": "xhttp",
+					"xhttpSettings": map[string]any{
+						"path": "/x",
+						"extra": map[string]any{
+							"noGRPCHeader": "not-a-bool",
+						},
+					},
+				},
+			},
+			validOutbound("proxy-ok-2"),
+			// Malformed unused support outbound must also be skipped without failing the sweep.
+			map[string]any{
+				"tag":            "bad-support",
+				"protocol":       "freedom",
+				"streamSettings": map[string]any{"security": 999},
+			},
+		},
+	}
+	probeBytes, err := json.Marshal(probeDoc)
+	if err != nil {
+		t.Fatalf("marshal probeDoc: %v", err)
+	}
+
+	rec := newProbeCallbackRecorder()
+	sess, err := StartProbe(
+		string(probeBytes),
+		"proxy-ok-1 proxy-bad-stream-json proxy-bad-xhttp-extra proxy-ok-2",
+		probeURL,
+		2000,
+		4,
+		rec,
+	)
+	if err != nil {
+		t.Fatalf("StartProbe should isolate malformed outbounds, got error: %v", err)
+	}
+	sess.Await()
+
+	got := rec.snapshot()
+	if got["proxy-ok-1"] <= 0 {
+		t.Fatalf("expected proxy-ok-1 > 0 ms, got %v", got)
+	}
+	if got["proxy-ok-2"] <= 0 {
+		t.Fatalf("expected proxy-ok-2 > 0 ms, got %v", got)
+	}
+	if got["proxy-bad-stream-json"] != -1 {
+		t.Fatalf("expected proxy-bad-stream-json = -1, got %v", got)
+	}
+	if got["proxy-bad-xhttp-extra"] != -1 {
+		t.Fatalf("expected proxy-bad-xhttp-extra = -1, got %v", got)
+	}
+
+	// Verify JSONC comment fallback still parses cleanly.
+	jsonc := fmt.Sprintf(`{
+		// comment forces serial.DecodeJSONConfig fallback
+		"outbounds": [{
+			"tag": "proxy-jsonc",
+			"protocol": "vless",
+			"settings": {
+				"vnext": [{
+					"address": "127.0.0.1",
+					"port": %d,
+					"users": [{"id": "%s", "encryption": "none"}]
+				}]
+			}
+		}]
+	}`, vlessPort, vlessUUID)
+	recJSONC := newProbeCallbackRecorder()
+	sessJSONC, err := StartProbe(jsonc, "proxy-jsonc", probeURL, 2000, 1, recJSONC)
+	if err != nil {
+		t.Fatalf("StartProbe(JSONC): %v", err)
+	}
+	sessJSONC.Await()
+	if gotJSONC := recJSONC.snapshot(); gotJSONC["proxy-jsonc"] <= 0 {
+		t.Fatalf("expected proxy-jsonc > 0 ms, got %v", gotJSONC)
+	}
+}
+
+type serializedCallbackChecker struct {
+	active        atomic.Int32
+	maxConcurrent atomic.Int32
+	count         atomic.Int32
+	cancelOnFirst bool
+	sessReady     chan struct{}
+	sess          *ProbeSession
+}
+
+func (c *serializedCallbackChecker) setSession(s *ProbeSession) {
+	c.sess = s
+	if c.sessReady != nil {
+		close(c.sessReady)
+	}
+}
+
+func (c *serializedCallbackChecker) OnResult(_ string, _ int) {
+	cur := c.active.Add(1)
+	for {
+		prev := c.maxConcurrent.Load()
+		if cur <= prev || c.maxConcurrent.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	time.Sleep(2 * time.Millisecond)
+	if c.cancelOnFirst {
+		if c.count.Add(1) == 1 {
+			if c.sessReady != nil {
+				<-c.sessReady
+			}
+			if c.sess != nil {
+				c.sess.Cancel()
+			}
+		}
+	} else {
+		c.count.Add(1)
+	}
+	c.active.Add(-1)
+}
+
+func TestStartProbeSerializesCallbacksAndAllowsCancelInsideCallback(t *testing.T) {
+	_ = Stop()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	probeURL := srv.URL + "/generate_204"
+
+	vlessPort := freeTCPPort(t)
+	vlessUUID := "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+	serverCfg := fmt.Sprintf(`{
+		"log": {"loglevel": "none"},
+		"inbounds": [{
+			"tag": "in-vless",
+			"listen": "127.0.0.1",
+			"port": %d,
+			"protocol": "vless",
+			"settings": {
+				"clients": [{"id": "%s"}],
+				"decryption": "none"
+			}
+		}],
+		"outbounds": [{
+			"tag": "direct",
+			"protocol": "freedom",
+			"settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
+		}]
+	}`, vlessPort, vlessUUID)
+	startXrayTestServer(t, serverCfg)
+
+	const total = 24
+	outbounds := make([]any, 0, total)
+	tags := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		tag := fmt.Sprintf("proxy-ser-%02d", i)
+		tags = append(tags, tag)
+		outbounds = append(outbounds, map[string]any{
+			"tag":      tag,
+			"protocol": "vless",
+			"settings": map[string]any{
+				"vnext": []any{map[string]any{
+					"address": "127.0.0.1",
+					"port":    vlessPort,
+					"users":   []any{map[string]any{"id": vlessUUID, "encryption": "none"}},
+				}},
+			},
+		})
+	}
+	probeBytes, err := json.Marshal(map[string]any{"outbounds": outbounds})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	// 1. All 24 concurrent workers must serialize through emitMu (maxConcurrent == 1).
+	checker := &serializedCallbackChecker{}
+	sess, err := StartProbe(string(probeBytes), strings.Join(tags, " "), probeURL, 3000, total, checker)
+	if err != nil {
+		t.Fatalf("StartProbe(serialize): %v", err)
+	}
+	sess.Await()
+	if got := checker.count.Load(); got != total {
+		t.Fatalf("expected %d callbacks, got %d", total, got)
+	}
+	if peak := checker.maxConcurrent.Load(); peak != 1 {
+		t.Fatalf("expected strictly serialized OnResult callbacks (maxConcurrent=1), got %d", peak)
+	}
+
+	// 2. Calling sess.Cancel() synchronously inside OnResult must not deadlock and must suppress tail callbacks.
+	cancelChecker := &serializedCallbackChecker{
+		cancelOnFirst: true,
+		sessReady:     make(chan struct{}),
+	}
+	sess2, err := StartProbe(string(probeBytes), strings.Join(tags, " "), probeURL, 3000, total, cancelChecker)
+	if err != nil {
+		t.Fatalf("StartProbe(cancel-in-cb): %v", err)
+	}
+	cancelChecker.setSession(sess2)
+
+	awaited := make(chan struct{})
+	go func() {
+		sess2.Await()
+		close(awaited)
+	}()
+	select {
+	case <-awaited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Cancel() inside OnResult deadlocked or stalled Await()")
+	}
+	if peak := cancelChecker.maxConcurrent.Load(); peak != 1 {
+		t.Fatalf("expected serialized OnResult under cancel-in-callback (maxConcurrent=1), got %d", peak)
+	}
+	if got := cancelChecker.count.Load(); got != 1 {
+		t.Fatalf("expected Cancel() inside first OnResult to suppress all subsequent callbacks, got %d", got)
+	}
+}
