@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.InetAddresses
+import android.net.IpPrefix
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -50,6 +51,7 @@ import com.mydrop.vpn.data.GeoAssetStore
 import com.mydrop.vpn.data.ResolveOutcome
 import java.io.File
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface as JavaNetworkInterface
 import java.util.concurrent.atomic.AtomicInteger
@@ -448,6 +450,12 @@ class MyDropVpnService : VpnService() {
      * UIDs belong in this snapshot too: a reinstalled package can keep its name and get a new UID.
      */
     private var tunAppRules: SplitTunnelRules? = null
+
+    /** Whether OS-level LAN route exclusions were active when [tunDescriptor] was built. */
+    private var tunBypassLan: Boolean? = null
+
+    /** MTU configured on [tunDescriptor] via `VpnService.Builder.setMtu`. */
+    private var tunMtu: Int? = null
 
     /** Whether Android Always-on Lockdown was active when [tunDescriptor] was built. */
     @Volatile private var tunLockdownEnabled: Boolean? = null
@@ -852,6 +860,8 @@ class MyDropVpnService : VpnService() {
         runCatching { tunDescriptor?.close() }
         tunDescriptor = null
         tunAppRules = null
+        tunBypassLan = null
+        tunMtu = null
         tunLockdownEnabled = null
         tunUidPolicy = null
 
@@ -1102,6 +1112,8 @@ class MyDropVpnService : VpnService() {
         runCatching { tunDescriptor?.close() }
         tunDescriptor = null
         tunAppRules = null
+        tunBypassLan = null
+        tunMtu = null
         tunLockdownEnabled = null
         tunUidPolicy = null
 
@@ -1705,17 +1717,15 @@ class MyDropVpnService : VpnService() {
      * the interface stays up across a stop and start: the key does not blink in the status bar, and
      * no packet finds its way out through a gap that never opens.
      *
-     * The exception is the per-app rules, because they are not in the document at all.
-     * `addDisallowedApplication` is a property of the platform tunnel, fixed at `establish` and
-     * afterwards readable only by the system. So a reload after somebody edits the application list
-     * reaches the core — which has nothing to do with that list — and leaves the UID ranges exactly
-     * as they were. [TunnelSettingsApplier] writes "settings reapplied" to the journal, the screen
-     * agrees, and the application just excluded goes on being carried by the tunnel until the user
-     * happens to disconnect and connect again. A setting that does not take effect and says it did
-     * is worse than one that plainly waits for a reconnect.
+     * The exception is properties owned by the platform tunnel itself — per-app rules, OS-level
+     * LAN bypass routes (`bypassLan`), interface `mtu`, and Android Always-on Lockdown state. Each
+     * is fixed at `establish` and afterwards readable only by the system. Reloading only the Xray
+     * core would leave the old UID ranges, routes, or MTU in force while [TunnelSettingsApplier]
+     * wrote "settings reapplied" to the journal.
      *
-     * Rebuilding costs the blink the paragraph above is protecting, so it happens only when the
-     * rules themselves changed — the one case where keeping the old interface is the wrong answer.
+     * Rebuilding costs the blink the paragraph above is protecting, so it happens only when one of
+     * those platform tunnel properties actually changed — the one case where keeping the old
+     * interface is the wrong answer.
      */
     private fun currentLockdownEnabled(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
@@ -1723,15 +1733,23 @@ class MyDropVpnService : VpnService() {
 
     private fun tunnelFor(): ParcelFileDescriptor {
         val container = (application as MyDropApplication).container
-        val wanted = container.installedApps.rules(container.settings.value)
+        val settings = container.settings.value
+        val wanted = container.installedApps.rules(settings)
         val lockdownEnabled = currentLockdownEnabled()
         val existing = tunDescriptor ?: return establishTunnel()
-        if (wanted == tunAppRules && tunLockdownEnabled == lockdownEnabled && tunUidPolicy != null) {
+        if (wanted == tunAppRules &&
+            tunBypassLan == settings.bypassLan &&
+            tunMtu == settings.mtu &&
+            tunLockdownEnabled == lockdownEnabled &&
+            tunUidPolicy != null
+        ) {
             return existing
         }
 
         val reason = when {
             wanted != tunAppRules -> "per-app rules changed"
+            tunBypassLan != settings.bypassLan -> "LAN bypass routes changed"
+            tunMtu != settings.mtu -> "MTU changed ($tunMtu -> ${settings.mtu})"
             tunLockdownEnabled != lockdownEnabled -> "lockdown mode changed"
             else -> "uid policy missing"
         }
@@ -1772,8 +1790,20 @@ class MyDropVpnService : VpnService() {
 
         builder.addAddress(XrayConfigFactory.TUN_ADDRESS_V4, XrayConfigFactory.TUN_PREFIX_V4)
         builder.addAddress(XrayConfigFactory.TUN_ADDRESS_V6, XrayConfigFactory.TUN_PREFIX_V6)
-        builder.addRoute("0.0.0.0", 0)
-        builder.addRoute("::", 0)
+        // OS-level routes keep local LAN / mesh / multicast traffic off the TUN when bypassLan is
+        // enabled (and Lockdown is off), while unconditionally capturing all public IPv4 and IPv6
+        // plus the TUN's own subnets so TUN_DNS_V4 always reaches Xray and IPv6 never leaks.
+        val routePlan = VpnRoutePolicy.build(
+            bypassLan = settings.bypassLan,
+            lockdownEnabled = lockdownEnabled,
+            sdkInt = Build.VERSION.SDK_INT,
+        )
+        for (route in routePlan.includeRoutes) {
+            builder.addRoute(route.address, route.prefixLength)
+        }
+        if (routePlan.excludeRoutes.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            applyExcludedRoutes(builder, routePlan.excludeRoutes)
+        }
 
         // Any address will do: with DNS hijacking on, the core answers whatever is asked of port 53
         // regardless of who it was addressed to. What matters is that applications are handed a
@@ -1854,6 +1884,8 @@ class MyDropVpnService : VpnService() {
             ?: throw IllegalStateException(strings.get(R.string.error_establish_null))
         tunDescriptor = descriptor
         tunAppRules = appRules
+        tunBypassLan = settings.bypassLan
+        tunMtu = settings.mtu
         tunLockdownEnabled = lockdownEnabled
         tunUidPolicy = uidPolicy
         logs.trace(
@@ -1862,10 +1894,24 @@ class MyDropVpnService : VpnService() {
                 "pkgs=${settings.splitTunnelPackages.size} " +
                 "excludedUids=${uidPolicy.excludedUids.size} " +
                 "allowedUids=${uidPolicy.allowedUids.size} " +
+                "bypassLan=${settings.bypassLan} " +
+                "mtu=${settings.mtu} " +
+                "routes=${routePlan.includeRoutes.size}in/${routePlan.excludeRoutes.size}ex " +
                 "allowBypass=${LockdownBypassPolicy.shouldAllowBypass(lockdownEnabled)} " +
                 "lockdown=$lockdownEnabled",
         )
         return descriptor
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun applyExcludedRoutes(
+        builder: Builder,
+        routes: List<VpnRoutePolicy.RoutePrefix>,
+    ) {
+        for (route in routes) {
+            // Every address produced by VpnRoutePolicy is a numeric literal, so getByName does no DNS lookup.
+            builder.excludeRoute(IpPrefix(InetAddress.getByName(route.address), route.prefixLength))
+        }
     }
 
     private fun resolvePackageUid(name: String): Int? = runCatching {

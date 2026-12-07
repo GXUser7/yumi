@@ -14,6 +14,7 @@ import com.mydrop.vpn.core.model.TlsOptions
 import com.mydrop.vpn.core.model.TransportOptions
 import com.mydrop.vpn.core.parse.DnsUriParser
 import com.mydrop.vpn.core.xray.XrayConfigFactory
+import com.mydrop.vpn.vpn.VpnRoutePolicy
 import com.mydrop.vpn.xray.yumi.Yumi
 import java.util.Base64
 import kotlinx.serialization.json.Json
@@ -207,16 +208,64 @@ class ConfigAndProtocolMatrixLeakE2eTest {
 
     @Test
     fun t1_a6_05_ipv6AlwaysCapturedOnTunEvenWhenEnableIpv6IsFalse() {
-        val config = parseConfig(settings = AppSettings(enableIpv6 = false))
-        val dns = config["dns"]!!.jsonObject
-        assertEquals("UseIPv4", dns["queryStrategy"]?.jsonPrimitive?.content)
+        for (bypassLan in listOf(false, true)) {
+            val config = parseConfig(settings = AppSettings(enableIpv6 = false, bypassLan = bypassLan))
+            val dns = config["dns"]!!.jsonObject
+            assertEquals("UseIPv4", dns["queryStrategy"]?.jsonPrimitive?.content)
 
-        // Verify MyDropVpnService establishes IPv6 address & ::/0 route unconditionally
+            val blocksIpv6OnTun = config.rules().any { rule ->
+                val inboundTags = rule["inboundTag"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+                val ips = rule["ip"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+                XrayConfigFactory.TUN_TAG in inboundTags &&
+                    "::/0" in ips &&
+                    rule["outboundTag"]?.jsonPrimitive?.content == XrayConfigFactory.BLOCK_TAG
+            }
+            assertTrue(
+                "tun-in -> ::/0 -> block must be present when enableIpv6=false (bypassLan=$bypassLan)",
+                blocksIpv6OnTun,
+            )
+        }
+
+        // Verify MyDropVpnService establishes IPv6 address unconditionally and delegates routing
+        // to VpnRoutePolicy (which does not accept enableIpv6 at all).
         val serviceSrc = E2eContractAdapters.readRepoFile(
             "shared/src/main/kotlin/com/mydrop/vpn/vpn/MyDropVpnService.kt",
         )
         assertTrue(serviceSrc.contains("builder.addAddress(XrayConfigFactory.TUN_ADDRESS_V6, XrayConfigFactory.TUN_PREFIX_V6)"))
-        assertTrue(serviceSrc.contains("builder.addRoute(\"::\", 0)"))
+        assertTrue(serviceSrc.contains("VpnRoutePolicy.build("))
+        assertTrue(serviceSrc.contains("builder.addRoute(route.address, route.prefixLength)"))
+
+        // Verify public IPv6 and TUN IPv6 are unconditionally captured across API 26-32 and 33+
+        // for every bypassLan / lockdown combination.
+        val publicIpv6Samples = listOf(
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            "2a00:1450:4001:81a::200e",
+            "::ffff:8.8.8.8",
+            "::1",
+            XrayConfigFactory.TUN_ADDRESS_V6,
+        )
+        for (sdk in listOf(26, 32, 33, 35)) {
+            for (bypassLan in listOf(false, true)) {
+                for (lockdown in listOf(false, true)) {
+                    val plan = VpnRoutePolicy.build(
+                        bypassLan = bypassLan,
+                        lockdownEnabled = lockdown,
+                        sdkInt = sdk,
+                    )
+                    for (ip in publicIpv6Samples) {
+                        assertTrue(
+                            "IPv6 $ip leaked outside TUN for sdk=$sdk bypassLan=$bypassLan lockdown=$lockdown",
+                            plan.routesToTun(ip),
+                        )
+                    }
+                    if (!bypassLan || lockdown) {
+                        assertTrue(plan.includeRoutes.any { it.cidr == "::/0" })
+                        assertTrue(plan.excludeRoutes.isEmpty())
+                    }
+                }
+            }
+        }
     }
 
     @Test

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/features/stats"
 	confserial "github.com/xtls/xray-core/infra/conf/serial"
 	xtun "github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport/internet"
@@ -1835,5 +1837,387 @@ func TestE2E_T5_ActiveFlowUDPPortReuseWith1800sConnIdle(t *testing.T) {
 	}
 	if udpPkts.Load() != 1 {
 		t.Fatalf("excluded UDP port reuse leaked packet to server: count=%d", udpPkts.Load())
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Issue #14: TCP Half-Close / Server FIN Propagation Through Guarded TUN
+// -----------------------------------------------------------------------------
+
+// readTCPUntilServerFIN reads IPv4 TCP segments for (serverPort -> clientPort),
+// ACKing received data and FIN, until the peer sends TCP FIN or timeout expires.
+func readTCPUntilServerFIN(
+	t *testing.T,
+	h *tunHarness,
+	srcIP, dstIP net.IP,
+	clientPort, serverPort uint16,
+	clientSeq uint32,
+	serverNextSeq uint32,
+	timeout time.Duration,
+) (received []byte, gotFin bool, nextServerSeq uint32, gotRst bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	nextServerSeq = serverNextSeq
+	for !gotFin && time.Now().Before(deadline) {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		raw, proto, ok := h.readPacket(rem)
+		if !ok {
+			break
+		}
+		if proto != header.IPv4ProtocolNumber || len(raw) < header.IPv4MinimumSize {
+			continue
+		}
+		ip4 := header.IPv4(raw)
+		if ip4.TransportProtocol() != header.TCPProtocolNumber {
+			continue
+		}
+		transport := raw[ip4.HeaderLength():]
+		if len(transport) < header.TCPMinimumSize {
+			continue
+		}
+		th := header.TCP(transport)
+		if th.SourcePort() != serverPort || th.DestinationPort() != clientPort {
+			continue
+		}
+		if th.Flags().Contains(header.TCPFlagRst) {
+			gotRst = true
+			return received, gotFin, nextServerSeq, gotRst
+		}
+		segStart := th.SequenceNumber()
+		payload := th.Payload()
+		advanced := false
+		if segStart == nextServerSeq {
+			if len(payload) > 0 {
+				received = append(received, payload...)
+				nextServerSeq += uint32(len(payload))
+				advanced = true
+			}
+			if th.Flags().Contains(header.TCPFlagFin) {
+				gotFin = true
+				nextServerSeq++
+				advanced = true
+			}
+		} else if diff := int32(nextServerSeq - segStart); diff > 0 {
+			overlap := uint32(diff)
+			if uint32(len(payload)) > overlap {
+				tail := payload[overlap:]
+				received = append(received, tail...)
+				nextServerSeq += uint32(len(tail))
+				advanced = true
+			}
+			if th.Flags().Contains(header.TCPFlagFin) && uint32(len(payload))+1 > overlap {
+				gotFin = true
+				nextServerSeq++
+				advanced = true
+			}
+		}
+		if advanced {
+			h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, clientPort, serverPort, clientSeq, nextServerSeq, header.TCPFlagAck, nil))
+		}
+	}
+	return received, gotFin, nextServerSeq, gotRst
+}
+
+// TestE2E_Issue14_RTSPServerImmediateCloseDeliversFINBeforeUplinkOnly simulates
+// Moonlight/Artemis RTSP over TCP 48010 against Apollo: client sends the request
+// without shutting down its write side and loops recv() waiting for server FIN,
+// while Apollo writes the RTSP 200 OK response and immediately closes the socket.
+// With uplinkOnly=4s, payload + TCP FIN must reach the client in <1s.
+func TestE2E_Issue14_RTSPServerImmediateCloseDeliversFINBeforeUplinkOnly(t *testing.T) {
+	const (
+		rtspReq  = "OPTIONS rtsp://192.168.1.10:48010 RTSP/1.0\r\nCSeq: 1\r\n\r\n"
+		rtspResp = "RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: DESCRIBE, SETUP, PLAY\r\n\r\n"
+	)
+
+	for _, withInboundStats := range []bool{false, true} {
+		name := "without_inbound_stats"
+		if withInboundStats {
+			name = "with_inbound_stats"
+		}
+		t.Run(name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen rtsp mock server: %v", err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+
+			serverDone := make(chan error, 1)
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				buf := make([]byte, len(rtspReq))
+				if _, err := io.ReadFull(c, buf); err != nil {
+					_ = c.Close()
+					serverDone <- fmt.Errorf("server ReadFull: %w", err)
+					return
+				}
+				if string(buf) != rtspReq {
+					_ = c.Close()
+					serverDone <- fmt.Errorf("unexpected RTSP request %q", string(buf))
+					return
+				}
+				if _, err := c.Write([]byte(rtspResp)); err != nil {
+					_ = c.Close()
+					serverDone <- fmt.Errorf("server Write: %w", err)
+					return
+				}
+				// Mirror Apollo's sock.shutdown(shutdown_both) + close immediately after response.
+				serverDone <- c.Close()
+			}()
+
+			serverPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+			dstIP := net.IPv4(203, 0, 113, 48).To4()
+
+			guard := newRecordingGuard(func(int, []byte, int, []byte, int) bool { return true })
+			cfg := buildTunConfigJSON(t, "", true, nil)
+			policyJSON := `"policy":{"levels":{"0":{"connIdle":30,"uplinkOnly":4,"downlinkOnly":4}}}`
+			if withInboundStats {
+				policyJSON = `"stats":{},"policy":{"levels":{"0":{"connIdle":30,"uplinkOnly":4,"downlinkOnly":4}},"system":{"statsInboundUplink":true,"statsInboundDownlink":true}}`
+			}
+			cfg = strings.Replace(cfg, `"log":`, policyJSON+`,"log":`, 1)
+			h := startGuardedTunHarness(t, cfg, yumi.NodeTagPrefix+"direct", guard, false)
+
+			srcIP := net.IPv4(172, 19, 0, 1).To4()
+			const srcPort = 62010
+			var clientSeq uint32 = 5000
+
+			h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, 0, header.TCPFlagSyn, nil))
+			synAck, ok := expectTCPFlags(t, h, serverPort, header.TCPFlagSyn|header.TCPFlagAck, 2*time.Second)
+			if !ok {
+				t.Fatal("expected SYN-ACK for RTSP TCP connection")
+			}
+			clientSeq++
+			serverNextSeq := synAck.SequenceNumber() + 1
+
+			// Complete 3-way handshake and send RTSP request WITHOUT closing client write side.
+			h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, header.TCPFlagAck, nil))
+			reqSentAt := time.Now()
+			h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, header.TCPFlagAck|header.TCPFlagPsh, []byte(rtspReq)))
+			clientSeq += uint32(len(rtspReq))
+
+			gotPayload, gotFin, serverNextSeq, gotRst := readTCPUntilServerFIN(
+				t, h, srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, 3*time.Second,
+			)
+			finLatency := time.Since(reqSentAt)
+			t.Logf("Issue #14 RTSP (%s): payload=%dB fin=%v rst=%v latency=%v (uplinkOnly=4s)", name, len(gotPayload), gotFin, gotRst, finLatency)
+
+			if gotRst {
+				t.Fatal("unexpected TCP RST instead of clean server FIN")
+			}
+			if string(gotPayload) != rtspResp {
+				t.Fatalf("RTSP response mismatch: got %q, want %q", string(gotPayload), rtspResp)
+			}
+			if !gotFin {
+				t.Fatal("server TCP FIN did not arrive within timeout (stalled on uplinkOnly)")
+			}
+			if finLatency >= time.Second {
+				t.Fatalf("TCP FIN took %v (>= 1s); expected immediate delivery well before uplinkOnly=4s", finLatency)
+			}
+
+			// Client cleanly closes its side after reading server FIN.
+			h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, header.TCPFlagAck|header.TCPFlagFin, nil))
+			clientSeq++
+
+			ackDeadline := time.Now().Add(2 * time.Second)
+			gotFinalAck := false
+			for time.Now().Before(ackDeadline) {
+				raw, proto, ok := h.readPacket(time.Until(ackDeadline))
+				if !ok {
+					break
+				}
+				if proto != header.IPv4ProtocolNumber || len(raw) < header.IPv4MinimumSize {
+					continue
+				}
+				ip4 := header.IPv4(raw)
+				if ip4.TransportProtocol() != header.TCPProtocolNumber {
+					continue
+				}
+				th := header.TCP(raw[ip4.HeaderLength():])
+				if th.SourcePort() == serverPort && th.DestinationPort() == srcPort &&
+					th.Flags().Contains(header.TCPFlagAck) && th.AckNumber() == clientSeq {
+					gotFinalAck = true
+					break
+				}
+			}
+			if !gotFinalAck {
+				t.Fatal("expected clean TCP ACK for client FIN")
+			}
+
+			select {
+			case err := <-serverDone:
+				if err != nil {
+					t.Fatalf("mock RTSP server error: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for mock RTSP server goroutine")
+			}
+
+			if withInboundStats {
+				sm, ok := h.inst.GetFeature(stats.ManagerType()).(stats.Manager)
+				if !ok || sm == nil {
+					t.Fatal("missing stats.Manager")
+				}
+				up := sm.GetCounter("inbound>>>tun-in>>>traffic>>>uplink")
+				down := sm.GetCounter("inbound>>>tun-in>>>traffic>>>downlink")
+				if up == nil || up.Value() < int64(len(rtspReq)) {
+					t.Fatalf("expected inbound uplink counter >= %d, got %v", len(rtspReq), up)
+				}
+				if down == nil || down.Value() < int64(len(rtspResp)) {
+					t.Fatalf("expected inbound downlink counter >= %d, got %v", len(rtspResp), down)
+				}
+			}
+		})
+	}
+}
+
+// TestE2E_Issue14_TCPHalfCloseServerClosesWriteClientContinuesUplink verifies
+// genuine TCP half-close: when the server calls CloseWrite() first, the client
+// receives server payload + TCP FIN immediately (<1s even with uplinkOnly=4s),
+// AND the client can still write uplink data afterwards before closing cleanly.
+func TestE2E_Issue14_TCPHalfCloseServerClosesWriteClientContinuesUplink(t *testing.T) {
+	const (
+		initialReq = "HELLO-HALF-CLOSE"
+		serverResp = "SERVER-HALF-CLOSE-RESP"
+		postFinReq = "CLIENT-UPLINK-AFTER-SERVER-FIN"
+	)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen half-close server: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	type serverResult struct {
+		postFin string
+		err     error
+	}
+	serverResCh := make(chan serverResult, 1)
+	go func() {
+		raw, err := ln.Accept()
+		if err != nil {
+			serverResCh <- serverResult{err: err}
+			return
+		}
+		defer raw.Close()
+		tc, ok := raw.(*net.TCPConn)
+		if !ok {
+			serverResCh <- serverResult{err: fmt.Errorf("expected *net.TCPConn, got %T", raw)}
+			return
+		}
+
+		buf := make([]byte, len(initialReq))
+		if _, err := io.ReadFull(tc, buf); err != nil {
+			serverResCh <- serverResult{err: fmt.Errorf("ReadFull initialReq: %w", err)}
+			return
+		}
+		if string(buf) != initialReq {
+			serverResCh <- serverResult{err: fmt.Errorf("unexpected initialReq %q", string(buf))}
+			return
+		}
+		if _, err := tc.Write([]byte(serverResp)); err != nil {
+			serverResCh <- serverResult{err: fmt.Errorf("Write serverResp: %w", err)}
+			return
+		}
+		// Half-close ONLY the server write side so server can still read post-FIN uplink.
+		if err := tc.CloseWrite(); err != nil {
+			serverResCh <- serverResult{err: fmt.Errorf("CloseWrite: %w", err)}
+			return
+		}
+
+		rest, err := io.ReadAll(tc)
+		serverResCh <- serverResult{postFin: string(rest), err: err}
+	}()
+
+	serverPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+	dstIP := net.IPv4(203, 0, 113, 49).To4()
+
+	guard := newRecordingGuard(func(int, []byte, int, []byte, int) bool { return true })
+	cfg := buildTunConfigJSON(t, "", true, nil)
+	cfg = strings.Replace(cfg, `"log":`, `"policy":{"levels":{"0":{"connIdle":30,"uplinkOnly":4,"downlinkOnly":4}}},"log":`, 1)
+	h := startGuardedTunHarness(t, cfg, yumi.NodeTagPrefix+"direct", guard, false)
+
+	srcIP := net.IPv4(172, 19, 0, 1).To4()
+	const srcPort = 62011
+	var clientSeq uint32 = 9000
+
+	h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, 0, header.TCPFlagSyn, nil))
+	synAck, ok := expectTCPFlags(t, h, serverPort, header.TCPFlagSyn|header.TCPFlagAck, 2*time.Second)
+	if !ok {
+		t.Fatal("expected SYN-ACK for half-close TCP connection")
+	}
+	clientSeq++
+	serverNextSeq := synAck.SequenceNumber() + 1
+
+	h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, header.TCPFlagAck, nil))
+	reqSentAt := time.Now()
+	h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, header.TCPFlagAck|header.TCPFlagPsh, []byte(initialReq)))
+	clientSeq += uint32(len(initialReq))
+
+	gotPayload, gotFin, serverNextSeq, gotRst := readTCPUntilServerFIN(
+		t, h, srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, 3*time.Second,
+	)
+	finLatency := time.Since(reqSentAt)
+	t.Logf("Issue #14 half-close: payload=%dB fin=%v rst=%v latency=%v (uplinkOnly=4s)", len(gotPayload), gotFin, gotRst, finLatency)
+
+	if gotRst {
+		t.Fatal("unexpected TCP RST during server half-close")
+	}
+	if string(gotPayload) != serverResp {
+		t.Fatalf("server half-close response mismatch: got %q, want %q", string(gotPayload), serverResp)
+	}
+	if !gotFin {
+		t.Fatal("expected immediate TCP FIN after server CloseWrite()")
+	}
+	if finLatency >= time.Second {
+		t.Fatalf("half-close TCP FIN took %v (>= 1s); expected well under uplinkOnly=4s", finLatency)
+	}
+
+	// After receiving and ACKing server FIN, client writes uplink data and then closes.
+	time.Sleep(50 * time.Millisecond)
+	h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, header.TCPFlagAck|header.TCPFlagPsh, []byte(postFinReq)))
+	clientSeq += uint32(len(postFinReq))
+	h.injectIPv4(buildIPv4TCPPacket(srcIP, dstIP, srcPort, serverPort, clientSeq, serverNextSeq, header.TCPFlagAck|header.TCPFlagFin, nil))
+	clientSeq++
+
+	select {
+	case res := <-serverResCh:
+		if res.err != nil {
+			t.Fatalf("half-close server error: %v", res.err)
+		}
+		if res.postFin != postFinReq {
+			t.Fatalf("post-FIN uplink mismatch: got %q, want %q", res.postFin, postFinReq)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to receive post-FIN uplink and client EOF")
+	}
+}
+
+// TestE2E_Issue14_UDPFlowUnaffectedWithUplinkOnlyPolicy confirms UDP echo flows
+// continue exchanging multiple packets cleanly with uplinkOnly policy active.
+func TestE2E_Issue14_UDPFlowUnaffectedWithUplinkOnlyPolicy(t *testing.T) {
+	udpIP, udpPort, pkts := startTunUDPEchoServer(t, "udp4", "127.0.0.1:0")
+	guard := newRecordingGuard(func(int, []byte, int, []byte, int) bool { return true })
+	cfg := buildTunConfigJSON(t, "", true, nil)
+	cfg = strings.Replace(cfg, `"log":`, `"policy":{"levels":{"0":{"connIdle":30,"uplinkOnly":4,"downlinkOnly":4}}},"log":`, 1)
+	h := startGuardedTunHarness(t, cfg, yumi.NodeTagPrefix+"direct", guard, false)
+
+	srcIP := net.IPv4(172, 19, 0, 1).To4()
+	const srcPort = 62012
+	for i := 0; i < 5; i++ {
+		msg := []byte(fmt.Sprintf("udp-keepalive-%d", i))
+		h.injectIPv4(buildIPv4UDPPacket(srcIP, udpIP.To4(), srcPort, udpPort, msg))
+		reply, ok := expectUDPPayload(t, h, udpPort, srcPort, 2*time.Second)
+		if !ok || !bytes.Equal(reply, msg) {
+			t.Fatalf("UDP packet %d failed: ok=%v reply=%q", i, ok, reply)
+		}
+	}
+	if pkts.Load() != 5 {
+		t.Fatalf("expected 5 echoed UDP packets, got %d", pkts.Load())
 	}
 }

@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
 
@@ -204,6 +205,7 @@ func (h *GuardedHandler) HandleConnection(conn net.Conn, destination v2net.Desti
 		return
 	}
 	source := v2net.DestinationFromAddr(remote)
+	rawConn := conn
 	if h.uplinkCounter != nil || h.downlinkCounter != nil {
 		conn = &stat.CounterConnection{
 			Connection:   conn,
@@ -243,9 +245,138 @@ func (h *GuardedHandler) HandleConnection(conn net.Conn, destination v2net.Desti
 
 	link := &transport.Link{
 		Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn)},
-		Writer: buf.NewWriter(conn),
+		Writer: newLinkWriter(rawConn, conn),
 	}
 	if err := h.dispatcher.DispatchLink(ctx, destination, link); err != nil {
 		errors.LogError(ctx, errors.New("connection closed").Base(err))
 	}
+}
+
+// closeWriter matches half-closable TCP connections (such as gVisor's *gonet.TCPConn)
+// while intentionally excluding UDP flows (*udpConn).
+type closeWriter interface {
+	CloseWrite() error
+}
+
+// closeWriteLinkWriter adapts a buf.Writer backed by a half-closable TCP connection
+// to common.Closable so common.Close(link.Writer) triggers CloseWrite() once.
+//
+// Why this is required: buf.NewWriter(*gonet.TCPConn) returns *buf.SequentialWriter
+// because *gonet.TCPConn does not implement syscall.Conn. SequentialWriter does not
+// implement common.Closable, turning every Xray outbound's task.Close(output) on
+// server EOF into a no-op until policy.uplinkOnly (30s in Yumi) expires. Clients
+// that wait for server TCP FIN before closing their write side (e.g. Moonlight/
+// Artemis RTSP over TCP 48010 with a 15s recv timeout) then fail with ETIMEDOUT.
+type closeWriteLinkWriter struct {
+	writer    buf.Writer
+	cw        closeWriter
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (w *closeWriteLinkWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	return w.writer.WriteMultiBuffer(mb)
+}
+
+func (w *closeWriteLinkWriter) Close() error {
+	w.closeOnce.Do(func() {
+		w.closeErr = w.cw.CloseWrite()
+	})
+	return w.closeErr
+}
+
+// closeWriteLinkIOWriter preserves io.Writer when the underlying buf.Writer supports
+// it (e.g. *buf.SequentialWriter) so callers such as buf.BufferedWriter keep their
+// direct io.Writer path.
+type closeWriteLinkIOWriter struct {
+	closeWriteLinkWriter
+	ioWriter io.Writer
+}
+
+func (w *closeWriteLinkIOWriter) Write(p []byte) (int, error) {
+	return w.ioWriter.Write(p)
+}
+
+// nonClosableLinkWriter hides net.Conn.Close() when buf.NewWriter returns a non-TCP
+// connection directly (such as *udpConn, which implements buf.Writer for full-cone
+// WriteMultiBuffer metadata). Calling common.Close(link.Writer) on *udpConn would
+// close its uplink egress channel and evict the flow; full UDP teardown belongs to
+// HandleConnection's defer conn.Close().
+type nonClosableLinkWriter struct {
+	writer buf.Writer
+}
+
+func (w *nonClosableLinkWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	return w.writer.WriteMultiBuffer(mb)
+}
+
+type nonClosableLinkIOWriter struct {
+	nonClosableLinkWriter
+	ioWriter io.Writer
+}
+
+func (w *nonClosableLinkIOWriter) Write(p []byte) (int, error) {
+	return w.ioWriter.Write(p)
+}
+
+var (
+	_ buf.Writer      = (*closeWriteLinkWriter)(nil)
+	_ common.Closable = (*closeWriteLinkWriter)(nil)
+	_ buf.Writer      = (*closeWriteLinkIOWriter)(nil)
+	_ io.Writer       = (*closeWriteLinkIOWriter)(nil)
+	_ common.Closable = (*closeWriteLinkIOWriter)(nil)
+	_ buf.Writer      = (*nonClosableLinkWriter)(nil)
+	_ buf.Writer      = (*nonClosableLinkIOWriter)(nil)
+	_ io.Writer       = (*nonClosableLinkIOWriter)(nil)
+)
+
+func unwrapCloseWriter(conn net.Conn) (closeWriter, bool) {
+	for conn != nil {
+		if cw, ok := conn.(closeWriter); ok {
+			return cw, true
+		}
+		sc, ok := conn.(*stat.CounterConnection)
+		if !ok {
+			return nil, false
+		}
+		conn = sc.Connection
+	}
+	return nil, false
+}
+
+// newLinkWriter builds the downlink buf.Writer for HandleConnection.
+// TCP flows whose underlying net.Conn supports CloseWrite() are wrapped so
+// common.Close(link.Writer) sends TCP FIN immediately without closing uplink reads.
+// Non-TCP flows (such as *udpConn) never get CloseWrite() or Close() invoked via
+// common.Close(link.Writer).
+func newLinkWriter(rawConn, conn net.Conn) buf.Writer {
+	return wrapLinkWriter(buf.NewWriter(conn), rawConn)
+}
+
+func wrapLinkWriter(w buf.Writer, rawConn net.Conn) buf.Writer {
+	if cw, ok := unwrapCloseWriter(rawConn); ok {
+		if iw, ok := w.(io.Writer); ok {
+			return &closeWriteLinkIOWriter{
+				closeWriteLinkWriter: closeWriteLinkWriter{
+					writer: w,
+					cw:     cw,
+				},
+				ioWriter: iw,
+			}
+		}
+		return &closeWriteLinkWriter{
+			writer: w,
+			cw:     cw,
+		}
+	}
+	if _, closable := w.(common.Closable); closable {
+		if iw, ok := w.(io.Writer); ok {
+			return &nonClosableLinkIOWriter{
+				nonClosableLinkWriter: nonClosableLinkWriter{writer: w},
+				ioWriter:              iw,
+			}
+		}
+		return &nonClosableLinkWriter{writer: w}
+	}
+	return w
 }

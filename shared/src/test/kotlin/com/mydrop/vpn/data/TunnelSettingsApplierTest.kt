@@ -15,6 +15,8 @@ class TunnelSettingsApplierTest {
 
     private fun baked(
         autoFailover: Boolean = false,
+        bypassLan: Boolean = AppSettings().bypassLan,
+        mtu: Int = AppSettings().mtu,
         fragmentMode: FragmentMode = FragmentMode.Off,
         customRules: CustomRules = CustomRules(),
         resolveServerAddress: Boolean = false,
@@ -23,11 +25,11 @@ class TunnelSettingsApplierTest {
         val defaults = AppSettings()
         return TunnelSettingsApplier.Baked(
             splitTunnelRules = SplitTunnelRules(SplitTunnelMode.Off, emptyMap()),
-            bypassLan = defaults.bypassLan,
+            bypassLan = bypassLan,
             blockAds = defaults.blockAds,
             blockQuic = defaults.blockQuic,
             enableIpv6 = defaults.enableIpv6,
-            mtu = defaults.mtu,
+            mtu = mtu,
             remoteDns = defaults.remoteDns,
             directDns = defaults.directDns,
             hijackDns = defaults.hijackDns,
@@ -93,5 +95,12 @@ class TunnelSettingsApplierTest {
                 baked(resolveDohUrl = "https://8.8.8.8/dns-query"),
             ),
         )
+    }
+
+    @Test
+    fun `changing bypassLan or mtu reloads tunnel so platform TUN routes and MTU rebuild`() {
+        val base = baked(bypassLan = true, mtu = 1280)
+        assertTrue(TunnelSettingsApplier.shouldReload(base, baked(bypassLan = false, mtu = 1280)))
+        assertTrue(TunnelSettingsApplier.shouldReload(base, baked(bypassLan = true, mtu = 1400)))
     }
 }

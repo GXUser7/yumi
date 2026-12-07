@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -13,7 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	v2net "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -1748,5 +1754,506 @@ func TestStackGVisor_CloseDetachesWaitsAndClosesEndpoint(t *testing.T) {
 	}
 	if ep2.closeCalls.Load() != 1 {
 		t.Fatalf("expected idempotent Close() to keep closeCalls=1, got %d", ep2.closeCalls.Load())
+	}
+}
+
+type testAtomicCounter struct {
+	val atomic.Int64
+}
+
+func (c *testAtomicCounter) Value() int64      { return c.val.Load() }
+func (c *testAtomicCounter) Set(v int64) int64 { return c.val.Swap(v) }
+func (c *testAtomicCounter) Add(v int64) int64 { return c.val.Add(v) - v }
+
+type mockHalfCloseConn struct {
+	mu              sync.Mutex
+	written         bytes.Buffer
+	closeWriteCalls atomic.Int32
+	closeCalls      atomic.Int32
+	closeWriteErr   error
+}
+
+func (c *mockHalfCloseConn) Read([]byte) (int, error) { return 0, io.EOF }
+func (c *mockHalfCloseConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.written.Write(p)
+}
+func (c *mockHalfCloseConn) Close() error {
+	c.closeCalls.Add(1)
+	return nil
+}
+func (c *mockHalfCloseConn) CloseWrite() error {
+	c.closeWriteCalls.Add(1)
+	return c.closeWriteErr
+}
+func (c *mockHalfCloseConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 48010}
+}
+func (c *mockHalfCloseConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(172, 19, 0, 1), Port: 50000}
+}
+func (c *mockHalfCloseConn) SetDeadline(time.Time) error      { return nil }
+func (c *mockHalfCloseConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *mockHalfCloseConn) SetWriteDeadline(time.Time) error { return nil }
+
+type mockPlainConn struct {
+	mu         sync.Mutex
+	written    bytes.Buffer
+	closeCalls atomic.Int32
+}
+
+func (c *mockPlainConn) Read([]byte) (int, error) { return 0, io.EOF }
+func (c *mockPlainConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.written.Write(p)
+}
+func (c *mockPlainConn) Close() error {
+	c.closeCalls.Add(1)
+	return nil
+}
+func (c *mockPlainConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53}
+}
+func (c *mockPlainConn) RemoteAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(172, 19, 0, 1), Port: 50001}
+}
+func (c *mockPlainConn) SetDeadline(time.Time) error      { return nil }
+func (c *mockPlainConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *mockPlainConn) SetWriteDeadline(time.Time) error { return nil }
+
+type bufWriterOnly struct {
+	written bytes.Buffer
+}
+
+func (w *bufWriterOnly) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	defer buf.ReleaseMulti(mb)
+	for _, b := range mb {
+		w.written.Write(b.Bytes())
+	}
+	return nil
+}
+
+func TestLinkWriter_TCPCloseWriteIdempotentAndStats(t *testing.T) {
+	// 1. Direct half-closable conn and CounterConnection-wrapped conn.
+	for _, withStats := range []bool{false, true} {
+		name := "direct"
+		if withStats {
+			name = "counter_wrapped"
+		}
+		t.Run(name, func(t *testing.T) {
+			raw := &mockHalfCloseConn{}
+			var conn net.Conn = raw
+			var writeCounter *testAtomicCounter
+			if withStats {
+				writeCounter = &testAtomicCounter{}
+				conn = &stat.CounterConnection{
+					Connection:   raw,
+					WriteCounter: writeCounter,
+				}
+			}
+
+			w := newLinkWriter(raw, conn)
+			if _, ok := w.(common.Closable); !ok {
+				t.Fatalf("expected TCP link writer to implement common.Closable, got %T", w)
+			}
+			iw, ok := w.(io.Writer)
+			if !ok {
+				t.Fatalf("expected TCP link writer to preserve io.Writer, got %T", w)
+			}
+
+			if err := w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("rtsp-"))}); err != nil {
+				t.Fatalf("WriteMultiBuffer failed: %v", err)
+			}
+			if _, err := iw.Write([]byte("200-ok")); err != nil {
+				t.Fatalf("io.Writer.Write failed: %v", err)
+			}
+			if got := raw.written.String(); got != "rtsp-200-ok" {
+				t.Fatalf("unexpected written bytes: got %q, want %q", got, "rtsp-200-ok")
+			}
+			if withStats && writeCounter.Value() != int64(len("rtsp-200-ok")) {
+				t.Fatalf("unexpected write counter: got %d, want %d", writeCounter.Value(), len("rtsp-200-ok"))
+			}
+
+			// common.Close must invoke CloseWrite() idempotently and never full Close().
+			if err := common.Close(w); err != nil {
+				t.Fatalf("first common.Close failed: %v", err)
+			}
+			if err := common.Close(w); err != nil {
+				t.Fatalf("second common.Close failed: %v", err)
+			}
+			if raw.closeWriteCalls.Load() != 1 {
+				t.Fatalf("expected CloseWrite called once via sync.Once, got %d", raw.closeWriteCalls.Load())
+			}
+			if raw.closeCalls.Load() != 0 {
+				t.Fatalf("common.Close(link.Writer) must not call full Close(), got %d", raw.closeCalls.Load())
+			}
+		})
+	}
+
+	// 2. Sentinel error from CloseWrite() is cached and returned idempotently.
+	wantErr := errors.New("synthetic close-write error")
+	rawErr := &mockHalfCloseConn{closeWriteErr: wantErr}
+	wErr := newLinkWriter(rawErr, rawErr)
+	if err := common.Close(wErr); !errors.Is(err, wantErr) {
+		t.Fatalf("first Close error = %v, want %v", err, wantErr)
+	}
+	if err := common.Close(wErr); !errors.Is(err, wantErr) {
+		t.Fatalf("second Close error = %v, want %v", err, wantErr)
+	}
+	if rawErr.closeWriteCalls.Load() != 1 {
+		t.Fatalf("expected CloseWrite called once on error path, got %d", rawErr.closeWriteCalls.Load())
+	}
+
+	// 3. buf.Writer that does not implement io.Writer stays non-io.Writer when wrapped.
+	bwOnly := &bufWriterOnly{}
+	rawOnly := &mockHalfCloseConn{}
+	wrappedOnly := wrapLinkWriter(bwOnly, rawOnly)
+	if _, ok := wrappedOnly.(io.Writer); ok {
+		t.Fatalf("expected wrapLinkWriter not to expose io.Writer when inner buf.Writer lacks it")
+	}
+	if err := wrappedOnly.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("mb"))}); err != nil {
+		t.Fatalf("WriteMultiBuffer on bufWriterOnly failed: %v", err)
+	}
+	if bwOnly.written.String() != "mb" {
+		t.Fatalf("unexpected bufWriterOnly output %q", bwOnly.written.String())
+	}
+	if err := common.Close(wrappedOnly); err != nil || rawOnly.closeWriteCalls.Load() != 1 {
+		t.Fatalf("expected CloseWrite on bufWriterOnly wrapper: err=%v calls=%d", err, rawOnly.closeWriteCalls.Load())
+	}
+}
+
+func TestLinkWriter_RealGVisorTCPHalfClosePreservesUplink(t *testing.T) {
+	for _, withStats := range []bool{false, true} {
+		name := "direct"
+		if withStats {
+			name = "counter_wrapped"
+		}
+		t.Run(name, func(t *testing.T) {
+			ep := channel.New(64, 1500, "")
+			defer ep.Close()
+
+			uplinkCounter := &testAtomicCounter{}
+			downlinkCounter := &testAtomicCounter{}
+			postFinDataCh := make(chan string, 1)
+			handlerErrCh := make(chan error, 1)
+
+			s, err := NewStack(context.Background(), StackOptions{
+				Endpoint: ep,
+			}, func(rawConn net.Conn, _ v2net.Destination) {
+				defer rawConn.Close()
+				conn := rawConn
+				if withStats {
+					conn = &stat.CounterConnection{
+						Connection:   rawConn,
+						ReadCounter:  uplinkCounter,
+						WriteCounter: downlinkCounter,
+					}
+				}
+				lw := newLinkWriter(rawConn, conn)
+
+				reqBuf := make([]byte, 32)
+				n, err := conn.Read(reqBuf)
+				if err != nil {
+					handlerErrCh <- err
+					return
+				}
+				if string(reqBuf[:n]) != "REQ" {
+					handlerErrCh <- errors.New("unexpected req: " + string(reqBuf[:n]))
+					return
+				}
+
+				if err := lw.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("RESP"))}); err != nil {
+					handlerErrCh <- err
+					return
+				}
+				// Trigger TCP FIN via common.Close(link.Writer) (idempotent) while keeping Read open.
+				if err := common.Close(lw); err != nil {
+					handlerErrCh <- err
+					return
+				}
+				if err := common.Close(lw); err != nil {
+					handlerErrCh <- err
+					return
+				}
+
+				rest, err := io.ReadAll(conn)
+				if err != nil {
+					handlerErrCh <- err
+					return
+				}
+				postFinDataCh <- string(rest)
+				handlerErrCh <- nil
+			})
+			if err != nil {
+				t.Fatalf("NewStack failed: %v", err)
+			}
+			if err := s.Start(); err != nil {
+				t.Fatalf("stack.Start failed: %v", err)
+			}
+			defer s.Close()
+
+			srcV4 := [4]byte{172, 19, 0, 1}
+			dstV4 := [4]byte{203, 0, 113, 42}
+			const srcPort = 43001
+			const dstPort = 48010
+			var clientSeq uint32 = 1000
+
+			injectIPv4(ep, buildIPv4TCPSYN(srcV4, dstV4, srcPort, dstPort, clientSeq))
+			pktSynAck, ok := readPacketTimeout(ep, 2*time.Second)
+			if !ok {
+				t.Fatal("expected SYN-ACK")
+			}
+			rawSynAck := packetToBytes(pktSynAck)
+			pktSynAck.DecRef()
+			thSynAck := header.TCP(rawSynAck[header.IPv4(rawSynAck).HeaderLength():])
+			if !thSynAck.Flags().Contains(header.TCPFlagSyn | header.TCPFlagAck) {
+				t.Fatalf("expected SYN-ACK, got %v", thSynAck.Flags())
+			}
+			clientSeq++
+			serverNextSeq := thSynAck.SequenceNumber() + 1
+
+			// Complete handshake and send REQ without closing client write side.
+			injectIPv4(ep, buildIPv4TCPPacket(srcV4, dstV4, srcPort, dstPort, clientSeq, serverNextSeq, header.TCPFlagAck|header.TCPFlagPsh, []byte("REQ")))
+			clientSeq += uint32(len("REQ"))
+
+			var received []byte
+			gotFin := false
+			deadline := time.Now().Add(2 * time.Second)
+			for (!gotFin || !bytes.Equal(received, []byte("RESP"))) && time.Now().Before(deadline) {
+				p, ok := readPacketTimeout(ep, time.Until(deadline))
+				if !ok {
+					break
+				}
+				b := packetToBytes(p)
+				p.DecRef()
+				ip := header.IPv4(b)
+				if ip.TransportProtocol() != header.TCPProtocolNumber {
+					continue
+				}
+				th := header.TCP(b[ip.HeaderLength():])
+				if th.SourcePort() != dstPort || th.DestinationPort() != srcPort {
+					continue
+				}
+				segStart := th.SequenceNumber()
+				payload := th.Payload()
+				if segStart == serverNextSeq {
+					received = append(received, payload...)
+					serverNextSeq += uint32(len(payload))
+					if th.Flags().Contains(header.TCPFlagFin) && !gotFin {
+						gotFin = true
+						serverNextSeq++
+					}
+					if len(payload) > 0 || th.Flags().Contains(header.TCPFlagFin) {
+						injectIPv4(ep, buildIPv4TCPPacket(srcV4, dstV4, srcPort, dstPort, clientSeq, serverNextSeq, header.TCPFlagAck, nil))
+					}
+				}
+			}
+			if !gotFin || string(received) != "RESP" {
+				t.Fatalf("expected RESP + TCP FIN immediately after CloseWrite, got fin=%v payload=%q", gotFin, string(received))
+			}
+
+			// Client can still write uplink data AFTER receiving server FIN.
+			postFin := []byte("UPLINK-AFTER-FIN")
+			injectIPv4(ep, buildIPv4TCPPacket(srcV4, dstV4, srcPort, dstPort, clientSeq, serverNextSeq, header.TCPFlagAck|header.TCPFlagPsh, postFin))
+			clientSeq += uint32(len(postFin))
+			injectIPv4(ep, buildIPv4TCPPacket(srcV4, dstV4, srcPort, dstPort, clientSeq, serverNextSeq, header.TCPFlagAck|header.TCPFlagFin, nil))
+			clientSeq++
+
+			select {
+			case err := <-handlerErrCh:
+				if err != nil {
+					t.Fatalf("handler failed: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for handler to receive post-FIN uplink and EOF")
+			}
+
+			if got := <-postFinDataCh; got != string(postFin) {
+				t.Fatalf("expected post-FIN uplink %q, got %q", string(postFin), got)
+			}
+			if withStats {
+				if downlinkCounter.Value() != int64(len("RESP")) {
+					t.Fatalf("downlink counter = %d, want %d", downlinkCounter.Value(), len("RESP"))
+				}
+				wantUp := int64(len("REQ") + len(postFin))
+				if uplinkCounter.Value() != wantUp {
+					t.Fatalf("uplink counter = %d, want %d", uplinkCounter.Value(), wantUp)
+				}
+			}
+		})
+	}
+}
+
+type noopCloseDispatcher struct {
+	onDispatch func(ctx context.Context, dest v2net.Destination, link *transport.Link) error
+}
+
+func (d *noopCloseDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (d *noopCloseDispatcher) Start() error      { return nil }
+func (d *noopCloseDispatcher) Close() error      { return nil }
+func (d *noopCloseDispatcher) Dispatch(context.Context, v2net.Destination) (*transport.Link, error) {
+	return nil, nil
+}
+func (d *noopCloseDispatcher) DispatchLink(ctx context.Context, dest v2net.Destination, link *transport.Link) error {
+	return d.onDispatch(ctx, dest, link)
+}
+
+func TestLinkWriter_UDPFlowUnaffectedByCommonClose(t *testing.T) {
+	// 1. Plain non-CloseWrite net.Conn is unaffected by common.Close(link.Writer).
+	plain := &mockPlainConn{}
+	pw := newLinkWriter(plain, plain)
+	if _, ok := pw.(common.Closable); ok {
+		t.Fatalf("plain non-CloseWrite conn must not be wrapped as common.Closable, got %T", pw)
+	}
+	if err := common.Close(pw); err != nil {
+		t.Fatalf("common.Close on plain writer returned error: %v", err)
+	}
+	if plain.closeCalls.Load() != 0 {
+		t.Fatalf("common.Close must not close non-CloseWrite conn, got %d", plain.closeCalls.Load())
+	}
+
+	// 2. Real *udpConn does not implement closeWriter, and common.Close(link.Writer)
+	// inside GuardedHandler.HandleConnection must leave the UDP flow open for both
+	// uplink reads and full-cone downlink writes (with and without CounterConnection).
+	for _, withStats := range []bool{false, true} {
+		name := "udp_direct"
+		if withStats {
+			name = "udp_counter_wrapped"
+		}
+		t.Run(name, func(t *testing.T) {
+			var replyMu sync.Mutex
+			type sentReply struct {
+				data []byte
+				src  v2net.Destination
+			}
+			var replies []sentReply
+
+			dispatched := make(chan struct{}, 1)
+			done := make(chan error, 1)
+
+			var uh *udpConnectionHandler
+			handler := &GuardedHandler{
+				ctx:    context.Background(),
+				config: &GuardedConfig{Tag: "tun-in"},
+				dispatcher: &noopCloseDispatcher{
+					onDispatch: func(_ context.Context, _ v2net.Destination, link *transport.Link) error {
+						// Verify link.Writer is NOT common.Closable and common.Close is a no-op.
+						if _, ok := link.Writer.(common.Closable); ok {
+							done <- errors.New("UDP link.Writer must not implement common.Closable")
+							return nil
+						}
+						if err := common.Close(link.Writer); err != nil {
+							done <- err
+							return nil
+						}
+
+						mb1, err := link.Reader.ReadMultiBuffer()
+						if err != nil {
+							done <- err
+							return nil
+						}
+						buf.ReleaseMulti(mb1)
+
+						// Call common.Close again mid-flow, then signal test to inject packet 2.
+						if err := common.Close(link.Writer); err != nil {
+							done <- err
+							return nil
+						}
+						dispatched <- struct{}{}
+
+						mb2, err := link.Reader.ReadMultiBuffer()
+						if err != nil {
+							done <- err
+							return nil
+						}
+						gotSecond := make([]byte, mb2.Len())
+						mb2.Copy(gotSecond)
+						buf.ReleaseMulti(mb2)
+						if string(gotSecond) != "udp-pkt-2" {
+							done <- errors.New("unexpected second UDP packet: " + string(gotSecond))
+							return nil
+						}
+
+						// Full-cone reply with explicit b.UDP source still succeeds after common.Close.
+						altSrc := v2net.UDPDestination(v2net.IPAddress([]byte{198, 51, 100, 7}), 9999)
+						respBuf := buf.FromBytes([]byte("udp-reply"))
+						respBuf.UDP = &altSrc
+						if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{respBuf}); err != nil {
+							done <- err
+							return nil
+						}
+						done <- nil
+						return nil
+					},
+				},
+			}
+			if withStats {
+				handler.uplinkCounter = &testAtomicCounter{}
+				handler.downlinkCounter = &testAtomicCounter{}
+			}
+
+			uh = newUDPConnectionHandler(
+				nil,
+				func(conn net.Conn, dest v2net.Destination) {
+					if _, ok := conn.(closeWriter); ok {
+						done <- errors.New("udpConn must not implement CloseWrite()")
+						return
+					}
+					handler.HandleConnection(conn, dest)
+				},
+				func(data []byte, src v2net.Destination, _ v2net.Destination) error {
+					replyMu.Lock()
+					replies = append(replies, sentReply{data: append([]byte(nil), data...), src: src})
+					replyMu.Unlock()
+					return nil
+				},
+			)
+			defer uh.CloseAll()
+
+			srcAddr := netip.MustParseAddr("172.19.0.1")
+			dstAddr := netip.MustParseAddr("203.0.113.11")
+			srcDest := v2net.UDPDestination(v2net.IPAddress(srcAddr.AsSlice()), 55100)
+			dstDest := v2net.UDPDestination(v2net.IPAddress(dstAddr.AsSlice()), 47998)
+			srcKey := makeUDPEndpointKey(srcAddr, 55100)
+			dstKey := makeUDPEndpointKey(dstAddr, 47998)
+
+			uh.HandlePacket(srcDest, dstDest, srcKey, dstKey, srcAddr.AsSlice(), 55100, dstAddr.AsSlice(), 47998, []byte("udp-pkt-1"))
+			select {
+			case <-dispatched:
+			case err := <-done:
+				t.Fatalf("UDP handler failed early: %v", err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for UDP packet 1")
+			}
+
+			// Flow must still be active in udpConns after common.Close(link.Writer).
+			uh.RLock()
+			_, stillTracked := uh.udpConns[srcKey]
+			uh.RUnlock()
+			if !stillTracked {
+				t.Fatal("common.Close(link.Writer) unexpectedly evicted active UDP flow")
+			}
+
+			uh.HandlePacket(srcDest, dstDest, srcKey, dstKey, srcAddr.AsSlice(), 55100, dstAddr.AsSlice(), 47998, []byte("udp-pkt-2"))
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("UDP flow failed after common.Close(link.Writer): %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for UDP packet 2 completion")
+			}
+
+			replyMu.Lock()
+			defer replyMu.Unlock()
+			if len(replies) != 1 || string(replies[0].data) != "udp-reply" {
+				t.Fatalf("expected 1 UDP reply 'udp-reply', got %+v", replies)
+			}
+			if !withStats && replies[0].src.Port != 9999 {
+				t.Fatalf("expected full-cone b.UDP port 9999 preserved on direct UDP flow, got %v", replies[0].src)
+			}
+		})
 	}
 }

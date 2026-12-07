@@ -2305,9 +2305,10 @@ object XrayConfigFactory {
                     addJsonObject {
                         put("type", "field")
                         // Spelled out rather than written as `geoip:private`, so that reaching the
-                        // router, the printer or a phone on the same Wi-Fi does not depend on a
-                        // twenty-three megabyte database having finished downloading. These ranges
-                        // are fixed by the RFCs that reserved them and will not change.
+                        // router, the printer, a mesh peer or a phone on the same Wi-Fi does not
+                        // depend on a twenty-three megabyte database having finished downloading
+                        // (and includes virtual LANs like Tailscale 100.64.0.0/10 and Radmin VPN
+                        // 26.0.0.0/8 that geoip:private does not cover).
                         putJsonArray("ip") { PRIVATE_RANGES.forEach { add(it) } }
                         put("outboundTag", DIRECT_TAG)
                     }
@@ -2529,12 +2530,22 @@ object XrayConfigFactory {
     private fun hostOf(resolver: String): String? =
         com.mydrop.vpn.core.net.extractAuthorityHost(resolver)
 
+    /**
+     * Private, link-local, and virtual-LAN address ranges sent `direct` when `bypassLan` is on.
+     *
+     * Beyond RFC 1918 / RFC 3927 / RFC 4193 / RFC 4291 ranges, two overlay prefixes are included:
+     * - `100.64.0.0/10` (RFC 6598 CGNAT): used by Tailscale and carrier-grade NAT peers.
+     * - `26.0.0.0/8`: used by Radmin VPN virtual LANs (common for local game streaming such as
+     *   Sunshine/Apollo and LAN multiplayer); sending it to a remote proxy breaks direct peer
+     *   reachability even though IANA originally assigned 26/8 outside RFC 1918.
+     */
     private val PRIVATE_RANGES = listOf(
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
         "169.254.0.0/16",
         "100.64.0.0/10",
+        "26.0.0.0/8",
         "fc00::/7",
         "fe80::/10",
     )
