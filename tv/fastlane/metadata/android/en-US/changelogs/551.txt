@@ -1,0 +1,3 @@
+- Fixed auto-select skipping background sweeps on Android TV when a cached ping exists: remaining unmeasured, stale, and newly refreshed servers now finish measuring after connect.
+- Eliminated race conditions on double-tap connect, initial VPN consent, and rapid disconnect/reconnect.
+- Added diagnostic tracing for auto-select, probes, sweeps, and subscription refreshes to `yumi.log`.

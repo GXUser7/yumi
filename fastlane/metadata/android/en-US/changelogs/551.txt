@@ -1,0 +1,3 @@
+- Fixed auto-select skipping background sweeps when at least one server already had a fresh ping: remaining unmeasured, stale, and newly refreshed servers now finish measuring after connect.
+- Eliminated race conditions on double-tap connect, initial VPN consent, and rapid disconnect/reconnect.
+- Added structured diagnostic tracing for auto-select, probes, sweeps, and subscription refreshes to `yumi.log`.
