@@ -60,6 +60,11 @@ class SubscriptionRefresher(
                     paymentUrl = result.subscription.paymentUrl,
                     supportUrl = result.subscription.supportUrl,
                 )
+                logs.trace(
+                    SUB_TAG,
+                    "refresh: ok nodes=${result.nodes.size} added=$added removed=$removed " +
+                        "latencies=${profiles.state.value.latencies.size}",
+                )
                 val counted = strings.plural(R.plurals.servers, result.nodes.size)
                 val detail = when {
                     added > 0 && removed > 0 ->
@@ -73,8 +78,13 @@ class SubscriptionRefresher(
 
             is SubscriptionUpdate.Failure -> {
                 profiles.recordSubscriptionError(subscription.id, result.message, result.metadata)
+                logs.trace(SUB_TAG, "refresh: failed")
                 logs.warn(R.string.log_subscription_message, subscription.name, result.message)
                 strings.get(R.string.log_subscription_message, subscription.name, result.message)
             }
         }
+
+    private companion object {
+        const val SUB_TAG = "YumiSub"
+    }
 }

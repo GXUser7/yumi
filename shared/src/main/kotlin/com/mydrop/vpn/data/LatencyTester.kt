@@ -14,6 +14,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.cert.X509Certificate
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReferenceArray
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
@@ -65,6 +66,7 @@ class LatencyTester(
     private val isTunnelRunning: () -> Boolean = { false },
     private val resolveNode: (ProxyNode, String) -> ProxyNode = DEFAULT_RESOLVE_NODE,
     private val dohBatchBudgetMillis: Long = ServerAddressResolver.DEFAULT_BATCH_BUDGET_MILLIS,
+    private val onTrace: ((String) -> Unit)? = null,
 ) {
 
     suspend fun measure(node: ProxyNode, mode: PingMode = PingMode.UrlTest): LatencyResult {
@@ -250,39 +252,61 @@ class LatencyTester(
         }
 
         val orderedResults = AtomicReferenceArray<LatencyResult>(nodes.size)
-        coroutineScope {
-            if (coreItems.isNotEmpty()) {
-                launch {
-                    measureWithCore(coreItems, settings, timeout, orderedResults, onResult)
+        val startedAtNanos = System.nanoTime()
+        val emittedCount = AtomicInteger(0)
+        val okCount = AtomicInteger(0)
+        val failCount = AtomicInteger(0)
+        val tracedOnResult: (LatencyResult) -> Unit = { result ->
+            emittedCount.incrementAndGet()
+            if (result.failed) failCount.incrementAndGet() else okCount.incrementAndGet()
+            onResult(result)
+        }
+        trace(
+            "measureAll: start total=${nodes.size} core=${coreItems.size} socket=${socketItems.size} " +
+                "mode=$mode timeout=${timeout}ms tunnelRunning=${isTunnelRunning()}",
+        )
+        try {
+            coroutineScope {
+                if (coreItems.isNotEmpty()) {
+                    launch {
+                        measureWithCore(coreItems, settings, timeout, orderedResults, tracedOnResult)
+                    }
                 }
-            }
-            if (socketItems.isNotEmpty()) {
-                launch {
-                    val resolvedSocketNodes = resolveNodesForBatch(
-                        socketItems.map { it.value },
-                        settings,
-                    )
-                    coroutineScope {
-                        val gate = Semaphore(maxConcurrency)
-                        socketItems.forEachIndexed { pos, (index, _) ->
-                            val resolved = resolvedSocketNodes[pos]
-                            launch {
-                                gate.withPermit {
-                                    coroutineContext.ensureActive()
-                                    val group = resolved.group
-                                    val result = if (group != null && group.members.isNotEmpty()) {
-                                        measureGroup(resolved, group, mode)
-                                    } else {
-                                        measureOne(resolved, mode)
+                if (socketItems.isNotEmpty()) {
+                    launch {
+                        val resolvedSocketNodes = resolveNodesForBatch(
+                            socketItems.map { it.value },
+                            settings,
+                        )
+                        coroutineScope {
+                            val gate = Semaphore(maxConcurrency)
+                            socketItems.forEachIndexed { pos, (index, _) ->
+                                val resolved = resolvedSocketNodes[pos]
+                                launch {
+                                    gate.withPermit {
+                                        coroutineContext.ensureActive()
+                                        val group = resolved.group
+                                        val result = if (group != null && group.members.isNotEmpty()) {
+                                            measureGroup(resolved, group, mode)
+                                        } else {
+                                            measureOne(resolved, mode)
+                                        }
+                                        orderedResults.set(index, result)
+                                        tracedOnResult(result)
                                     }
-                                    orderedResults.set(index, result)
-                                    onResult(result)
                                 }
                             }
                         }
                     }
                 }
             }
+        } finally {
+            val elapsedMillis = (System.nanoTime() - startedAtNanos) / 1_000_000L
+            trace(
+                "measureAll: end total=${nodes.size} emitted=${emittedCount.get()} " +
+                    "ok=${okCount.get()} fail=${failCount.get()} cancelled=${!coroutineContext.isActive} " +
+                    "elapsed=${elapsedMillis}ms",
+            )
         }
 
         return List(nodes.size) { index ->
@@ -329,7 +353,12 @@ class LatencyTester(
             }
         }
 
+        val dohStartedAtNanos = if (settings.resolveServerAddress) System.nanoTime() else 0L
         val resolvedMembers = resolveNodesForBatch(uniqueMembers.values.toList(), settings)
+        if (settings.resolveServerAddress) {
+            val dohElapsedMillis = (System.nanoTime() - dohStartedAtNanos) / 1_000_000L
+            trace("measureWithCore: doh members=${uniqueMembers.size} elapsed=${dohElapsedMillis}ms")
+        }
         coroutineContext.ensureActive()
 
         val lock = Any()
@@ -451,6 +480,10 @@ class LatencyTester(
         }
         coroutineContext.ensureActive()
         return List(nodes.size) { index -> out.get(index) ?: nodes[index] }
+    }
+
+    private fun trace(message: String) {
+        runCatching { onTrace?.invoke(message) }
     }
 
     private fun effectiveTimeoutMillis(): Int = timeoutProvider().coerceIn(

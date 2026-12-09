@@ -143,8 +143,18 @@ class AppContainer(context: Context) {
     val latencyTester = LatencyTester(
         timeoutProvider = { settings.value.probeTimeoutMillis },
         settingsProvider = { settings.value },
-        coreProber = XrayCore::probeNodes,
+        coreProber = CoreProber { nodes, currentSettings, timeoutMillis, concurrency, onResult ->
+            XrayCore.probeNodes(
+                nodes = nodes,
+                settings = currentSettings,
+                timeoutMillis = timeoutMillis,
+                concurrency = concurrency,
+                onTrace = { logs.trace(PROBE_TAG, it) },
+                onResult = onResult,
+            )
+        },
         isTunnelRunning = { XrayCore.running },
+        onTrace = { logs.trace(PING_TAG, it) },
     )
     val tunnelHealth = TunnelHealthCheck(
         logs = logs,
@@ -283,7 +293,7 @@ class AppContainer(context: Context) {
         configs = tunnelConfigs,
         logs = logs,
         settings = settings,
-        onStartAborted = { tunnelLauncher.clearPendingContinuation() },
+        onStartAborted = { tunnelLauncher.clearPendingContinuation("start_aborted") },
     )
 
     /**
@@ -339,6 +349,17 @@ class AppContainer(context: Context) {
     val pingCoordinator: FilteredPingCoordinator = FilteredPingCoordinator.batched(
         scope = applicationScope,
         recordLatencies = ::recordSurvivingLatencies,
+        onTrace = { logs.trace(PING_TAG, it) },
+    )
+
+    private val autoSelectContinuation = AutoSelectContinuationCoordinator(
+        scope = applicationScope,
+        profiles = profiles,
+        settings = settings,
+        tunnel = tunnel,
+        latencyTester = latencyTester,
+        pingCoordinator = pingCoordinator,
+        logs = logs,
     )
 
     /**
@@ -353,7 +374,8 @@ class AppContainer(context: Context) {
         logs = logs,
         strings = strings,
         rulesChangeFor = { node -> tunnelConfigs.rulesChangeFor(node) },
-        onContinueSweep = ::continueAutoSelectSweep,
+        onContinueSweep = autoSelectContinuation::launch,
+        onCancelContinuation = autoSelectContinuation::cancelActive,
     )
 
     val subscriptionRefresher = SubscriptionRefresher(
@@ -492,27 +514,12 @@ class AppContainer(context: Context) {
         }
     }
 
-    private fun continueAutoSelectSweep(remaining: List<com.mydrop.vpn.core.model.ProxyNode>) {
-        if (remaining.isEmpty()) return
-        if (tunnel.isReal && tunnel.state.value !is VpnState.Connected) return
-        pingCoordinator.ping(
-            nodes = remaining,
-            mode = settings.value.pingMode,
-            measure = { targetNodes, mode, onResult ->
-                // Re-filter against current profiles in case a subscription refresh retired nodes
-                // between wave 1 and VpnState.Connected.
-                val liveIds = profiles.nodes.mapTo(HashSet()) { it.id }
-                val targets = targetNodes.filter { it.id in liveIds }
-                if (targets.isEmpty()) return@ping emptyList()
-                latencyTester.measureAll(targets, mode, onResult)
-            },
-        )
-    }
-
     private companion object {
         /** Members past this buy nothing: the app only ever chooses from the lists above. */
         const val SWITCHABLE_LIMIT = com.mydrop.vpn.core.model.FailoverGroup.SWITCHABLE
         const val COROUTINE_TAG = "YumiCoroutine"
+        const val PING_TAG = "YumiPing"
+        const val PROBE_TAG = "YumiProbe"
         const val MAX_COROUTINE_STACK_CHARS = 8_192
     }
 

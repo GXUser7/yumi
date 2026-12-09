@@ -742,7 +742,11 @@ class MyDropVpnService : VpnService() {
         var shouldOpenApp = false
         tunnelLock.withLock {
             if (request != connectRequests.get()) return@withLock
-            runCatching { (application as? MyDropApplication)?.container?.tunnelLauncher?.clearPendingContinuation() }
+            runCatching {
+                (application as? MyDropApplication)?.container?.tunnelLauncher?.clearPendingContinuation(
+                    "pending_connect_abort:${reason::class.simpleName}",
+                )
+            }
             when (reason) {
                 PendingConnectAbort.NeedsConsent -> {
                     logs.warn(
@@ -865,7 +869,11 @@ class MyDropVpnService : VpnService() {
         tunMtu = null
         tunLockdownEnabled = null
         tunUidPolicy = null
-        runCatching { (application as? MyDropApplication)?.container?.tunnelLauncher?.clearPendingContinuation() }
+        runCatching {
+            val launcher = (application as? MyDropApplication)?.container?.tunnelLauncher
+            launcher?.clearPendingContinuation("destroy_timeout")
+            launcher?.cancelActiveContinuation("destroy_timeout")
+        }
 
         carriedUploadBytes = 0
         carriedDownloadBytes = 0
@@ -1017,7 +1025,11 @@ class MyDropVpnService : VpnService() {
                     startWakeMonitor()
                     synchronized(wakeRecovery) { wakeRecovery.onCoreReset(SystemClock.elapsedRealtime()) }
                     _state.value = VpnState.Connected(nodeId, sessionStartedAtMillis)
-                    runCatching { (application as? MyDropApplication)?.container?.tunnelLauncher?.launchPendingContinuation() }
+                    runCatching {
+                        (application as? MyDropApplication)?.container?.tunnelLauncher?.launchPendingContinuation()
+                    }.onFailure { error ->
+                        logs.trace(NATIVE_TAG, "launchPendingContinuation failed: ${error.message}")
+                    }
                     logs.info(
                         if (reloading) R.string.log_tunnel_switched else R.string.log_tunnel_up,
                         nodeName,
@@ -1119,7 +1131,11 @@ class MyDropVpnService : VpnService() {
         tunMtu = null
         tunLockdownEnabled = null
         tunUidPolicy = null
-        runCatching { (application as? MyDropApplication)?.container?.tunnelLauncher?.clearPendingContinuation() }
+        runCatching {
+            val launcher = (application as? MyDropApplication)?.container?.tunnelLauncher
+            launcher?.clearPendingContinuation("stop_tunnel")
+            launcher?.cancelActiveContinuation("stop_tunnel")
+        }
 
         carriedUploadBytes = 0
         carriedDownloadBytes = 0

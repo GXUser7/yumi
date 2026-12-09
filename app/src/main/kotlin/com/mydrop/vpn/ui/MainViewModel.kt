@@ -455,16 +455,23 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     // ------------------------------------------------------------- Tunnel
 
+    private var connectJob: Job? = null
+
     fun toggleConnection() {
         // A tap on a control that is busy stopping is not a request to start again. `isActive` is
         // false while disconnecting, so the tap used to fall through to connect: an impatient
         // second press on "Отключение…" put the tunnel straight back up behind the stop.
         if (uiState.value.vpnState is VpnState.Disconnecting) return
         if (uiState.value.vpnState.isActive) {
+            connectJob?.cancel()
+            connectJob = null
             container.tunnelLauncher.disconnect()
             return
         }
-        viewModelScope.launch {
+        // Ignore duplicate taps while wave 1 is sweeping so two concurrent connect() calls never
+        // race clearPendingContinuation("resolve") or double-start the core.
+        if (connectJob?.isActive == true) return
+        connectJob = viewModelScope.launch {
             when (val outcome = container.tunnelLauncher.connect()) {
                 is ConnectOutcome.Started -> Unit
 
@@ -486,6 +493,21 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         pendingConnectNodeId = null
         if (!granted) {
             emit(R.string.message_no_vpn_permission)
+            return
+        }
+        // When autoSelectFastest is on, route back through TunnelLauncher.connect() instead of
+        // connectTo(): the initial NeedsConsent cleared wave-1's pendingContinuation, and
+        // connect() now hits the fresh cache immediately while re-queuing all remaining
+        // unmeasured/stale filtered servers for post-connect background continuation.
+        if (container.settings.value.autoSelectFastest) {
+            if (connectJob?.isActive == true) return
+            connectJob = viewModelScope.launch {
+                when (val outcome = container.tunnelLauncher.connect()) {
+                    is ConnectOutcome.Started -> Unit
+                    is ConnectOutcome.NeedsConsent -> emit(R.string.message_no_vpn_permission)
+                    is ConnectOutcome.Rejected -> emit(outcome.reason)
+                }
+            }
             return
         }
         // Said rather than swallowed. The node can be gone — nothing was selected when consent
@@ -553,6 +575,8 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         // exactly where it started.
         val state = uiState.value.vpnState
         if (!state.isActive || state.activeNodeId == nodeId) return
+        connectJob?.cancel()
+        connectJob = null
         container.profiles.nodes
             .firstOrNull { it.id == nodeId }
             ?.let { container.tunnelLauncher.connectTo(it, "server tapped") }

@@ -16,6 +16,7 @@ import com.mydrop.vpn.xray.yumi.Yumi
 import java.io.Closeable
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -241,20 +242,36 @@ object XrayCore : TunnelBridge {
         settings: AppSettings,
         timeoutMillis: Int,
         concurrency: Int,
+        onTrace: ((String) -> Unit)? = null,
         onResult: (nodeId: String, millis: Int?) -> Unit,
     ) {
         if (nodes.isEmpty()) return
         coroutineContext.ensureActive()
+        val startedAtNanos = System.nanoTime()
         val supported = ArrayList<ProxyNode>(nodes.size)
+        var unsupportedCount = 0
         for (node in nodes) {
             if (XrayConfigFactory.unsupported(node) == null) {
                 supported.add(node)
             } else {
+                unsupportedCount++
                 onResult(node.id, null)
             }
         }
-        if (supported.isEmpty()) return
+        if (supported.isEmpty()) {
+            runCatching {
+                onTrace?.invoke(
+                    "probeNodes: all nodes unsupported total=${nodes.size} unsupported=$unsupportedCount",
+                )
+            }
+            return
+        }
         if (version == null) {
+            runCatching {
+                onTrace?.invoke(
+                    "probeNodes: native core unavailable (version=null) supported=${supported.size}",
+                )
+            }
             supported.forEach { onResult(it.id, null) }
             return
         }
@@ -263,7 +280,18 @@ object XrayCore : TunnelBridge {
 
         withContext(Dispatchers.IO) {
             coroutineContext.ensureActive()
-            val configJson = XrayConfigFactory.buildProbeConfig(supported, settings)
+            val configJson = runCatching {
+                XrayConfigFactory.buildProbeConfig(supported, settings)
+            }.getOrElse { error ->
+                Log.w(TAG, "buildProbeConfig failed: ${error.message}")
+                runCatching {
+                    onTrace?.invoke(
+                        "probeNodes: buildProbeConfig failed (${error::class.simpleName}: ${error.message}) " +
+                            "supported=${supported.size}",
+                    )
+                }
+                throw error
+            }
             val tagToNodeId = HashMap<String, String>(supported.size * 2)
             val tagsBuilder = StringBuilder(supported.size * 24)
             for (node in supported) {
@@ -277,6 +305,8 @@ object XrayCore : TunnelBridge {
             coroutineContext.ensureActive()
 
             val reported = ConcurrentHashMap.newKeySet<String>(supported.size)
+            val okCount = AtomicInteger(0)
+            val failCount = AtomicInteger(0)
             val session = runCatching {
                 Yumi.startProbe(
                     configJson,
@@ -290,13 +320,21 @@ object XrayCore : TunnelBridge {
                         runCatching {
                             val nodeId = tagToNodeId[tag] ?: return@runCatching
                             if (reported.add(nodeId)) {
-                                onResult(nodeId, delay.toInt().takeIf { it > 0 })
+                                val ms = delay.toInt().takeIf { it > 0 }
+                                if (ms != null) okCount.incrementAndGet() else failCount.incrementAndGet()
+                                onResult(nodeId, ms)
                             }
                         }
                     },
                 )
             }.getOrElse { error ->
                 Log.w(TAG, "startProbe failed: ${error.message}")
+                runCatching {
+                    onTrace?.invoke(
+                        "probeNodes: startProbe failed (${error::class.simpleName}: ${error.message}) " +
+                            "supported=${supported.size} active=$isActive",
+                    )
+                }
                 if (isActive) {
                     supported.forEach { node ->
                         if (reported.add(node.id)) onResult(node.id, null)
@@ -310,21 +348,40 @@ object XrayCore : TunnelBridge {
                     runCatching { session.cancel() }
                 }
             }
+            var awaitError: Throwable? = null
+            var missingFilled = 0
             try {
                 if (!isActive) {
                     runCatching { session.cancel() }
                 }
                 session.await()
+                if (isActive) {
+                    supported.forEach { node ->
+                        if (reported.add(node.id)) {
+                            missingFilled++
+                            failCount.incrementAndGet()
+                            onResult(node.id, null)
+                        }
+                    }
+                }
+            } catch (error: Throwable) {
+                awaitError = error
+                throw error
             } finally {
                 if (!isActive) {
                     runCatching { session.cancel() }
                 }
                 cancelHandle?.dispose()
-            }
-
-            if (isActive) {
-                supported.forEach { node ->
-                    if (reported.add(node.id)) onResult(node.id, null)
+                val elapsedMillis = (System.nanoTime() - startedAtNanos) / 1_000_000L
+                runCatching {
+                    onTrace?.invoke(
+                        "probeNodes: end total=${nodes.size} supported=${supported.size} " +
+                            "unsupported=$unsupportedCount reported=${reported.size} " +
+                            "ok=${okCount.get()} fail=${failCount.get()} missingFilled=$missingFilled " +
+                            "concurrency=$concurrency timeout=${timeoutMillis}ms " +
+                            "cancelled=${!isActive} error=${awaitError?.let { it::class.simpleName } ?: "-"} " +
+                            "elapsed=${elapsedMillis}ms",
+                    )
                 }
             }
         }

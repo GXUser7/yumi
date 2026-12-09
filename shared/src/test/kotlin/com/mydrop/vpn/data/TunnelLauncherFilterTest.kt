@@ -85,6 +85,7 @@ class TunnelLauncherFilterTest {
         val settings: SettingsRepository,
         val tunnel: RecordingTunnelController,
         val logs: LogRepository,
+        val diagnostics: DiagnosticLog,
         val launcher: TunnelLauncher,
         val scope: CoroutineScope,
     )
@@ -97,6 +98,7 @@ class TunnelLauncherFilterTest {
         isRealTunnel: Boolean = false,
         initialTunnelState: VpnState = VpnState.Disconnected,
         onContinueSweep: ((List<ProxyNode>) -> Unit)? = null,
+        clock: () -> Long = System::currentTimeMillis,
         block: suspend (Harness) -> Unit,
     ) {
         val dir = folder.newFolder()
@@ -110,7 +112,13 @@ class TunnelLauncherFilterTest {
                 isReal = isRealTunnel,
                 initialState = initialTunnelState,
             )
-            val logs = LogRepository(strings)
+            val diagnostics = DiagnosticLog(
+                directory = dir,
+                enabled = true,
+                name = "yumi-test.log",
+                maxBytes = 256 * 1024L,
+            )
+            val logs = LogRepository(strings, diagnostics)
             val launcher = TunnelLauncher(
                 profiles = profiles,
                 settings = settings,
@@ -121,9 +129,10 @@ class TunnelLauncherFilterTest {
                 sweepBudgetMillis = sweepBudgetMillis,
                 needsConsent = needsConsent,
                 onContinueSweep = onContinueSweep,
+                clock = clock,
             )
             runBlocking {
-                block(Harness(profiles, settings, tunnel, logs, launcher, scope))
+                block(Harness(profiles, settings, tunnel, logs, diagnostics, launcher, scope))
             }
         } finally {
             scope.cancel()
@@ -968,6 +977,280 @@ class TunnelLauncherFilterTest {
             h.launcher.switchTo(nodes[2], reloadConfig = true)
             h.launcher.launchPendingContinuation()
             assertTrue("switchTo must clear stale pending continuation", continuationBatches.isEmpty())
+        }
+    }
+
+    @Test
+    fun `cache hit with one fresh server still queues all unmeasured and stale filtered candidates for continuation`() {
+        val now = 10_000_000L
+        val probeCallsBeforeConnect = AtomicInteger(0)
+        val connectedYet = AtomicBoolean(false)
+        val continuedIds = mutableListOf<String>()
+        val continuationDone = CompletableDeferred<Unit>()
+        var continuationJob: kotlinx.coroutines.Job? = null
+        lateinit var coordinator: FilteredPingCoordinator
+        lateinit var tester: LatencyTester
+
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            if (!connectedYet.get()) {
+                probeCallsBeforeConnect.incrementAndGet()
+            }
+            probedNodes.forEachIndexed { idx, candidate ->
+                onResult(candidate.id, if (idx % 4 == 0) null else 50 + idx)
+            }
+        }
+        tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = {
+                AppSettings(
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                )
+            },
+        )
+
+        withHarness(
+            latencyTester = tester,
+            clock = { now },
+            onContinueSweep = { remaining ->
+                connectedYet.set(true)
+                continuedIds += remaining.map { it.id }
+                continuationJob = coordinator.ping(
+                    nodes = remaining,
+                    mode = PingMode.UrlTest,
+                    measure = { targets, mode, onResult -> tester.measureAll(targets, mode, onResult) },
+                    onComplete = { continuationDone.complete(Unit) },
+                )
+            },
+        ) { h ->
+            coordinator = FilteredPingCoordinator.batched(
+                scope = h.scope,
+                recordLatencies = h.profiles::recordLatencies,
+                batchWindowMillis = 20L,
+            )
+
+            val allowed = (1..30).map { i -> node("de-$i", "${WorldMap.flagOf("DE")} Berlin $i") }
+            val excluded = (1..5).map { i -> node("ru-$i", "${WorldMap.flagOf("RU")} Moscow $i") }
+            h.profiles.addNodes(allowed + excluded)
+            h.profiles.selectNode("de-1")
+            h.settings.update {
+                it.copy(
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                    serverFilterCountries = setOf("RU"),
+                    serverFilterCountryMode = CountryFilterMode.Exclude,
+                )
+            }
+
+            val freshAt = now - 60_000L
+            val staleAt = now - TunnelLauncher.FRESH_WINDOW_MILLIS - 1L
+            // 1 fresh alive at top, 5 fresh failed ('нет'), 6 stale (3 previously working + 3 failed), 18 unmeasured.
+            h.profiles.recordLatencies(
+                listOf(LatencyResult("de-1", 45, freshAt, failed = false)) +
+                    (2..6).map { i -> LatencyResult("de-$i", 0, freshAt, failed = true) } +
+                    (7..9).map { i -> LatencyResult("de-$i", 80 - i, staleAt, failed = false) } +
+                    (10..12).map { i -> LatencyResult("de-$i", 0, staleAt, failed = true) },
+            )
+
+            val outcome = h.launcher.connect()
+
+            assertEquals("Connect must use cached fresh fastest server without blocking on wave 1", 0, probeCallsBeforeConnect.get())
+            assertEquals(ConnectOutcome.Started(allowed[0]), outcome)
+            assertEquals(listOf("de-1"), h.tunnel.connectedNow.map { it.first.id })
+
+            // Continuation must include all 24 unmeasured + stale allowed nodes and skip fresh (de-1..de-6) and excluded (ru-*).
+            assertEquals(24, continuedIds.size)
+            assertTrue(continuedIds.none { it.startsWith("ru-") })
+            assertTrue((1..6).none { "de-$it" in continuedIds })
+            // Priority order: stale previously-working (fastest first: de-9, de-8, de-7) -> unmeasured (de-13..de-30) -> stale failed (de-10..de-12).
+            assertEquals(listOf("de-9", "de-8", "de-7"), continuedIds.take(3))
+            assertEquals((13..30).map { "de-$it" }, continuedIds.subList(3, 21))
+            assertEquals(listOf("de-10", "de-11", "de-12"), continuedIds.takeLast(3))
+
+            withTimeout(5_000L) { continuationDone.await() }
+            continuationJob?.join()
+
+            val latencies = h.profiles.state.value.latencies
+            for (candidate in allowed) {
+                assertTrue("Allowed ${candidate.id} must have a measurement after continuation", latencies.containsKey(candidate.id))
+            }
+            for (blocked in excluded) {
+                assertFalse("Excluded ${blocked.id} must never be measured", latencies.containsKey(blocked.id))
+            }
+
+            val diag = h.diagnostics.read()
+            assertTrue("Expected cache-hit trace in yumi.log, got:\n$diag", diag.contains("T/YumiAutoSelect resolve: cache-hit"))
+            assertTrue("Expected continuation=24 in yumi.log, got:\n$diag", diag.contains("continuation=24"))
+            assertTrue("Expected continuation launch trace in yumi.log, got:\n$diag", diag.contains("T/YumiAutoSelect continuation: launch count=24"))
+        }
+    }
+
+    @Test
+    fun `freshness boundary treats exact FRESH_WINDOW_MILLIS age as fresh and one ms older as stale`() {
+        val now = 20_000_000L
+        val exactFresh = now - TunnelLauncher.FRESH_WINDOW_MILLIS
+        val justStale = exactFresh - 1L
+        val continuedBatches = mutableListOf<List<String>>()
+
+        withHarness(
+            clock = { now },
+            onContinueSweep = { remaining -> continuedBatches += remaining.map { it.id } },
+        ) { h ->
+            val n1 = node("n1", "Fresh Ok")
+            val n2 = node("n2", "Fresh Fail")
+            val n3 = node("n3", "Stale Node")
+            h.profiles.addNodes(listOf(n1, n2, n3))
+            h.settings.update { it.copy(autoSelectFastest = true, pingMode = PingMode.UrlTest, resolveServerAddress = false) }
+
+            // 1. All 3 at exact boundary -> zero continuation needed.
+            h.profiles.recordLatencies(
+                listOf(
+                    LatencyResult("n1", 30, exactFresh, failed = false),
+                    LatencyResult("n2", 0, exactFresh, failed = true),
+                    LatencyResult("n3", 50, exactFresh, failed = false),
+                ),
+            )
+            assertEquals(ConnectOutcome.Started(n1), h.launcher.connect())
+            assertTrue("Exact boundary must not trigger unnecessary continuation", continuedBatches.isEmpty())
+
+            // 2. Make n3 1ms older than FRESH_WINDOW_MILLIS -> ONLY n3 is queued for continuation.
+            h.profiles.recordLatency(LatencyResult("n3", 50, justStale, failed = false))
+            assertEquals(ConnectOutcome.Started(n1), h.launcher.connect())
+            assertEquals(listOf(listOf("n3")), continuedBatches)
+        }
+    }
+
+    @Test
+    fun `retry connect after NeedsConsent hits fresh wave-1 cache and queues remaining unmeasured servers`() {
+        val now = 30_000_000L
+        val waveCalls = AtomicInteger(0)
+        val continuedBatches = mutableListOf<List<String>>()
+        val prober = CoreProber { probedNodes, _, _, _, onResult ->
+            waveCalls.incrementAndGet()
+            onResult(probedNodes[0].id, 22)
+            onResult(probedNodes[1].id, null)
+            delay(30_000L)
+        }
+        val tester = LatencyTester(
+            coreProber = prober,
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+        )
+
+        withHarness(
+            latencyTester = tester,
+            sweepBudgetMillis = 150L,
+            consentIntent = android.content.Intent(),
+            clock = { now },
+            onContinueSweep = { remaining -> continuedBatches += remaining.map { it.id } },
+        ) { h ->
+            val nodes = (1..8).map { i -> node("s$i", "Server $i") }
+            h.profiles.addNodes(nodes)
+            h.settings.update { it.copy(autoSelectFastest = true, pingMode = PingMode.UrlTest, resolveServerAddress = false) }
+
+            // First connect asks for VPN consent after wave 1 times out, discarding wave 1's pending continuation.
+            val first = h.launcher.connect()
+            assertTrue(first is ConnectOutcome.NeedsConsent)
+            assertTrue(continuedBatches.isEmpty())
+            assertEquals(1, waveCalls.get())
+            assertTrue(
+                "Expected clear reason logged in diagnostics",
+                h.diagnostics.read().contains("continuation: cleared count=6 reason=needs_consent"),
+            )
+
+            // User grants VPN consent -> second connect() hits fresh s1 immediately and queues s3..s8.
+            h.tunnel.consentIntent = null
+            val second = h.launcher.connect()
+            assertEquals(ConnectOutcome.Started(nodes[0]), second)
+            assertEquals("Second connect must hit wave-1 cache without running wave 1 again", 1, waveCalls.get())
+            assertEquals(listOf((3..8).map { "s$it" }), continuedBatches)
+        }
+    }
+
+    @Test
+    fun `reconcileContinuationTargets drops retired and fresh nodes while appending newly refreshed nodes`() {
+        val now = 50_000_000L
+        val freshAt = now - 30_000L
+        val staleAt = now - TunnelLauncher.FRESH_WINDOW_MILLIS - 10_000L
+
+        val retired = node("retired", "Retired")
+        val fresh = node("fresh", "Fresh")
+        val stale = node("stale", "Stale")
+        val queuedUnmeasured = node("q1", "Queued Unmeasured")
+        val newlyRefreshed = node("new1", "Newly Refreshed")
+        val alreadyAttempted = node("att1", "Already Attempted")
+
+        val reconciled = reconcileContinuationTargets(
+            queued = listOf(retired, fresh, queuedUnmeasured, stale, alreadyAttempted),
+            currentFiltered = listOf(fresh, stale, queuedUnmeasured, newlyRefreshed, alreadyAttempted),
+            latencies = mapOf(
+                "fresh" to LatencyResult("fresh", 20, freshAt, failed = false),
+                "stale" to LatencyResult("stale", 90, staleAt, failed = false),
+            ),
+            nowMillis = now,
+            alreadyAttemptedIds = setOf("att1"),
+        )
+
+        assertEquals(listOf("q1", "stale", "new1"), reconciled.map { it.id })
+        assertTrue(reconcileContinuationTargets(listOf(queuedUnmeasured), emptyList(), emptyMap(), now).isEmpty())
+    }
+
+    @Test
+    fun `FilteredPingCoordinator and LatencyTester emit start, end, rejection, and cancellation traces`() = runBlocking {
+        val coordinatorTraces = mutableListOf<String>()
+        val testerTraces = mutableListOf<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val gate = CompletableDeferred<Unit>()
+            val started = CompletableDeferred<Unit>()
+            val tester = LatencyTester(
+                coreProber = CoreProber { probedNodes, _, _, _, onResult ->
+                    started.complete(Unit)
+                    gate.await()
+                    probedNodes.forEachIndexed { idx, n ->
+                        onResult(n.id, if (idx == 0) 25 else null)
+                    }
+                },
+                settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = false) },
+                onTrace = { synchronized(testerTraces) { testerTraces += it } },
+            )
+            val coordinator = FilteredPingCoordinator.batched(
+                scope = scope,
+                recordLatencies = {},
+                batchWindowMillis = 10L,
+                onTrace = { synchronized(coordinatorTraces) { coordinatorTraces += it } },
+            )
+
+            val nodes = listOf(node("t1", "One"), node("t2", "Two"))
+            val job = coordinator.ping(
+                nodes = nodes,
+                mode = PingMode.UrlTest,
+                measure = { list, mode, onResult -> tester.measureAll(list, mode, onResult) },
+            )
+            assertTrue(job != null)
+            withTimeout(2_000L) { started.await() }
+
+            // Overlapping sweep must be rejected and traced.
+            val rejected = coordinator.ping(
+                nodes = nodes,
+                mode = PingMode.UrlTest,
+                measure = { list, mode, onResult -> tester.measureAll(list, mode, onResult) },
+            )
+            assertNull(rejected)
+
+            gate.complete(Unit)
+            job?.join()
+
+            assertTrue(coordinatorTraces.any { it.contains("coordinator: start count=2") })
+            assertTrue(coordinatorTraces.any { it.contains("coordinator: rejected (already running") })
+            assertTrue(coordinatorTraces.any { it.contains("coordinator: end count=2 delivered=2 ok=1 fail=1 cancelled=false") })
+            assertTrue(testerTraces.any { it.contains("measureAll: start total=2 core=2 socket=0") })
+            assertTrue(testerTraces.any { it.contains("measureAll: end total=2 emitted=2 ok=1 fail=1 cancelled=false") })
+        } finally {
+            scope.cancel()
         }
     }
 }

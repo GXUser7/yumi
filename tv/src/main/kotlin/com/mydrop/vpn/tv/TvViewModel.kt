@@ -187,6 +187,8 @@ class TvViewModel(
     fun selectNode(node: ProxyNode) {
         container.profiles.selectNode(node.id)
         if (uiState.value.vpnState.isActive && uiState.value.vpnState.activeNodeId != node.id) {
+            connectJob?.cancel()
+            connectJob = null
             container.tunnelLauncher.connectTo(node, "TV server selected")
         }
     }
@@ -339,13 +341,18 @@ class TvViewModel(
 
     /* ── Tunnel ──────────────────────────────────────────────────────────────────────────── */
 
+    private var connectJob: Job? = null
+
     fun toggleConnection() {
         if (uiState.value.vpnState is VpnState.Disconnecting) return
         if (uiState.value.vpnState.isActive) {
+            connectJob?.cancel()
+            connectJob = null
             container.tunnelLauncher.disconnect()
             return
         }
-        viewModelScope.launch {
+        if (connectJob?.isActive == true) return
+        connectJob = viewModelScope.launch {
             when (val outcome = container.tunnelLauncher.connect()) {
                 is ConnectOutcome.Started -> Unit
                 is ConnectOutcome.NeedsConsent -> {
@@ -364,12 +371,24 @@ class TvViewModel(
         val node = (pendingConnectNodeId?.let { id -> container.profiles.nodes.firstOrNull { it.id == id } })
             ?: container.profiles.selectedNode()
         pendingConnectNodeId = null
-        if (!granted || node == null) {
-            _messages.tryEmit(
-                applicationContext.getString(
-                    if (granted) R.string.tv_no_selected_server else R.string.tv_vpn_permission_denied,
-                ),
-            )
+        if (!granted) {
+            _messages.tryEmit(applicationContext.getString(R.string.tv_vpn_permission_denied))
+            return
+        }
+        if (container.settings.value.autoSelectFastest) {
+            if (connectJob?.isActive == true) return
+            connectJob = viewModelScope.launch {
+                when (val outcome = container.tunnelLauncher.connect()) {
+                    is ConnectOutcome.Started -> Unit
+                    is ConnectOutcome.NeedsConsent ->
+                        _messages.emit(applicationContext.getString(R.string.tv_vpn_permission_denied))
+                    is ConnectOutcome.Rejected -> _messages.emit(outcome.reason)
+                }
+            }
+            return
+        }
+        if (node == null) {
+            _messages.tryEmit(applicationContext.getString(R.string.tv_no_selected_server))
             return
         }
         container.tunnelLauncher.connectTo(node, "TV VPN consent granted")

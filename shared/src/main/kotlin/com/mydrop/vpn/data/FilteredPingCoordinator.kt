@@ -3,6 +3,8 @@ package com.mydrop.vpn.data
 import com.mydrop.vpn.core.model.LatencyResult
 import com.mydrop.vpn.core.model.PingMode
 import com.mydrop.vpn.core.model.ProxyNode
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -26,6 +28,7 @@ class FilteredPingCoordinator private constructor(
     private val recordLatencies: ((List<LatencyResult>) -> Unit)?,
     private val batchWindowMillis: Long,
     private val maxBatchSize: Int,
+    private val onTrace: ((String) -> Unit)? = null,
 ) {
     constructor(
         scope: CoroutineScope,
@@ -36,6 +39,7 @@ class FilteredPingCoordinator private constructor(
         recordLatencies = null,
         batchWindowMillis = DEFAULT_BATCH_WINDOW_MILLIS,
         maxBatchSize = DEFAULT_MAX_BATCH_SIZE,
+        onTrace = null,
     )
     private val _pingingNodeIds = MutableStateFlow<Set<String>>(emptySet())
     val pingingNodeIds: StateFlow<Set<String>> = _pingingNodeIds.asStateFlow()
@@ -58,18 +62,31 @@ class FilteredPingCoordinator private constructor(
         mode: PingMode,
         measure: suspend (List<ProxyNode>, PingMode, (LatencyResult) -> Unit) -> List<LatencyResult>,
         onComplete: suspend () -> Unit = {},
+        followUp: (() -> List<ProxyNode>)? = null,
     ): Job? {
         if (nodes.isEmpty()) return null
         val ids = nodes.mapTo(HashSet(nodes.size * 2)) { it.id }
         val job: Job = synchronized(lock) {
-            if (activeJob?.isCompleted == false) return null
+            if (activeJob?.isCompleted == false) {
+                trace("coordinator: rejected (already running, requested=${nodes.size}, mode=$mode)")
+                return null
+            }
             val created = scope.launch(start = CoroutineStart.LAZY) {
+                val startedAtNanos = System.nanoTime()
+                val deliveredCount = AtomicInteger(0)
+                val okCount = AtomicInteger(0)
+                val failCount = AtomicInteger(0)
+                var totalCount = nodes.size
+                var extraIds: Set<String> = emptySet()
+                var cancelled = false
+                var failure: Throwable? = null
+                trace("coordinator: start count=${nodes.size} mode=$mode")
                 _pingingNodeIds.update { it + ids }
                 val pendingLock = Any()
                 val flushLock = Any()
-                val useBatching = nodes.size > 1 && batchWindowMillis > 0L && maxBatchSize > 1
+                val useBatching = (nodes.size > 1 || followUp != null) && batchWindowMillis > 0L && maxBatchSize > 1
                 val pending = if (useBatching) {
-                    ArrayList<LatencyResult>(minOf(nodes.size, maxBatchSize))
+                    ArrayList<LatencyResult>(minOf(maxOf(nodes.size, 8), maxBatchSize))
                 } else {
                     null
                 }
@@ -118,26 +135,60 @@ class FilteredPingCoordinator private constructor(
                     null
                 }
 
-                try {
-                    measure(nodes, mode) { result ->
-                        if (pending == null) {
-                            synchronized(flushLock) {
-                                deliverBatch(listOf(result))
-                            }
-                        } else {
-                            val shouldFlush = synchronized(pendingLock) {
-                                pending.add(result)
-                                pending.size >= maxBatchSize
-                            }
-                            if (shouldFlush) {
-                                flushPending()
-                            }
+                val deliverResult: (LatencyResult) -> Unit = { result ->
+                    deliveredCount.incrementAndGet()
+                    if (result.failed) failCount.incrementAndGet() else okCount.incrementAndGet()
+                    if (pending == null || totalCount == 1) {
+                        synchronized(flushLock) {
+                            deliverBatch(listOf(result))
+                        }
+                    } else {
+                        val shouldFlush = synchronized(pendingLock) {
+                            pending.add(result)
+                            pending.size >= maxBatchSize
+                        }
+                        if (shouldFlush) {
+                            flushPending()
                         }
                     }
+                }
+
+                try {
+                    measure(nodes, mode, deliverResult)
+                    if (followUp != null && isActive) {
+                        // Commit pass-1 latencies before inspecting profiles for newly arrived nodes,
+                        // and clear pass-1 spinners so only the follow-up rows spin during pass 2.
+                        flushPending()
+                        _pingingNodeIds.update { it - ids }
+                        val extra = followUp()
+                        if (extra.isNotEmpty() && isActive) {
+                            val followUpIds = extra.mapTo(HashSet(extra.size * 2)) { it.id }
+                            extraIds = followUpIds
+                            totalCount += extra.size
+                            _pingingNodeIds.update { it + followUpIds }
+                            trace("coordinator: follow-up count=${extra.size} mode=$mode")
+                            measure(extra, mode, deliverResult)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    cancelled = true
+                    throw e
+                } catch (e: Throwable) {
+                    failure = e
+                    throw e
                 } finally {
                     flusher?.cancel()
                     flushPending()
-                    _pingingNodeIds.update { it - ids }
+                    _pingingNodeIds.update { current ->
+                        val afterPass1 = current - ids
+                        if (extraIds.isEmpty()) afterPass1 else afterPass1 - extraIds
+                    }
+                    val elapsedMillis = (System.nanoTime() - startedAtNanos) / 1_000_000L
+                    trace(
+                        "coordinator: end count=$totalCount delivered=${deliveredCount.get()} " +
+                            "ok=${okCount.get()} fail=${failCount.get()} cancelled=$cancelled " +
+                            "error=${failure?.let { it::class.simpleName } ?: "-"} elapsed=${elapsedMillis}ms",
+                    )
                 }
                 onComplete()
             }
@@ -158,6 +209,10 @@ class FilteredPingCoordinator private constructor(
         return job
     }
 
+    private fun trace(message: String) {
+        runCatching { onTrace?.invoke(message) }
+    }
+
     companion object {
         const val DEFAULT_BATCH_WINDOW_MILLIS = 120L
         const val DEFAULT_MAX_BATCH_SIZE = 32
@@ -167,12 +222,14 @@ class FilteredPingCoordinator private constructor(
             recordLatencies: (List<LatencyResult>) -> Unit,
             batchWindowMillis: Long = DEFAULT_BATCH_WINDOW_MILLIS,
             maxBatchSize: Int = DEFAULT_MAX_BATCH_SIZE,
+            onTrace: ((String) -> Unit)? = null,
         ): FilteredPingCoordinator = FilteredPingCoordinator(
             scope = scope,
             recordLatency = { recordLatencies(listOf(it)) },
             recordLatencies = recordLatencies,
             batchWindowMillis = batchWindowMillis,
             maxBatchSize = maxBatchSize,
+            onTrace = onTrace,
         )
     }
 }

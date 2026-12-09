@@ -8,6 +8,7 @@ import com.mydrop.vpn.core.model.ProxyNode
 import com.mydrop.vpn.core.model.ServerFilter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -77,27 +78,61 @@ class TunnelLauncher(
     private val needsConsent: () -> Boolean = { tunnel.permissionIntent() != null },
     /**
      * Triggered after a tunnel starts when the budgeted pre-connect auto-select sweep timed out
-     * with filtered candidates still unmeasured, so the remaining servers finish measuring in the
-     * background without leaving blank rows.
+     * with filtered candidates still unmeasured, or when a cached fast server let connect proceed
+     * immediately while other filtered candidates were still unmeasured or stale, so the remaining
+     * servers finish measuring in the background without leaving blank rows.
      */
     private val onContinueSweep: ((List<ProxyNode>) -> Unit)? = null,
+    /**
+     * Cancels any already-launched auto-select continuation sweep (for example on disconnect,
+     * tunnel teardown, or before a fresh wave-1 sweep) without disturbing a user's manual ping.
+     */
+    private val onCancelContinuation: ((String) -> Unit)? = null,
+    /** Wall clock for freshness checks. Overridable in tests. */
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    private val pendingContinuation = AtomicReference<List<ProxyNode>>(emptyList())
+    private data class PendingContinuation(val targets: List<ProxyNode>)
+
+    private val pendingContinuation = AtomicReference<PendingContinuation?>(null)
 
     /**
-     * Atomically consumes any filtered candidates left unmeasured by the latest budgeted
-     * auto-select sweep and hands them to [onContinueSweep]. At-most-once across both
-     * [connect] and `MyDropVpnService`'s `ACTION_CONNECT` path.
+     * Atomically consumes any pending auto-select continuation, reconciles it against live
+     * filtered nodes (catching nodes added by a subscription refresh between resolve and
+     * `Connected`), and hands any remaining unmeasured/stale targets to [onContinueSweep].
+     * At-most-once across both [connect] and `MyDropVpnService`'s `ACTION_CONNECT` path.
      */
     fun launchPendingContinuation() {
-        val remaining = pendingContinuation.getAndSet(emptyList())
-        if (remaining.isEmpty()) return
-        onContinueSweep?.invoke(remaining)
+        val pending = pendingContinuation.getAndSet(null) ?: return
+        if (!settings.value.autoSelectFastest) {
+            logs.trace(TAG, "continuation: launch skipped (autoSelectFastest=false, queued=${pending.targets.size})")
+            return
+        }
+        val liveTargets = reconcileContinuationTargets(
+            queued = pending.targets,
+            currentFiltered = filteredNodes(),
+            latencies = profiles.state.value.latencies,
+            nowMillis = clock(),
+        )
+        logs.trace(
+            TAG,
+            "continuation: launch count=${liveTargets.size} queued=${pending.targets.size} " +
+                "callback=${onContinueSweep != null}",
+        )
+        if (liveTargets.isEmpty()) return
+        onContinueSweep?.invoke(liveTargets)
     }
 
     /** Discards any queued post-connect sweep continuation (e.g. on disconnect, abort, or consent denial). */
-    fun clearPendingContinuation() {
-        pendingContinuation.set(emptyList())
+    fun clearPendingContinuation(reason: String = "cleared") {
+        val dropped = pendingContinuation.getAndSet(null)
+        if (dropped != null && dropped.targets.isNotEmpty()) {
+            logs.trace(TAG, "continuation: cleared count=${dropped.targets.size} reason=$reason")
+        }
+    }
+
+    /** Cancels any already-running auto-select continuation sweep (never touches a manual ping). */
+    fun cancelActiveContinuation(reason: String = "cancelled") {
+        onCancelContinuation?.invoke(reason)
     }
 
     /**
@@ -122,17 +157,17 @@ class TunnelLauncher(
         val node = when (val resolved = resolveNodeOutcome()) {
             is ResolveOutcome.Selected -> resolved.node
             ResolveOutcome.NoServers -> {
-                clearPendingContinuation()
+                clearPendingContinuation("no_servers")
                 return ConnectOutcome.Rejected(strings.get(R.string.error_no_server_selected))
             }
             ResolveOutcome.NoFilteredServers -> {
-                clearPendingContinuation()
+                clearPendingContinuation("no_filtered")
                 return ConnectOutcome.Rejected(strings.get(R.string.error_no_filtered_servers))
             }
         }
 
         tunnel.permissionIntent()?.let {
-            clearPendingContinuation()
+            clearPendingContinuation("needs_consent")
             return ConnectOutcome.NeedsConsent(it)
         }
 
@@ -152,7 +187,7 @@ class TunnelLauncher(
 
     /** Connects to a server the caller has already chosen, e.g. a tap in the server list. */
     fun connectTo(node: ProxyNode, reason: String = "connectTo") {
-        clearPendingContinuation()
+        clearPendingContinuation("connectTo:$reason")
         tunnel.connect(node, reason)
     }
 
@@ -170,7 +205,7 @@ class TunnelLauncher(
      * every connection they had open.
      */
     fun switchTo(node: ProxyNode, reloadConfig: Boolean = false) {
-        clearPendingContinuation()
+        clearPendingContinuation("switchTo")
         profiles.selectNode(node.id)
         // A pointer swap moves the tunnel between servers the running core already holds. It
         // cannot deliver anything else — and the resolver is not a server, it is baked into the
@@ -202,7 +237,8 @@ class TunnelLauncher(
     }
 
     fun disconnect() {
-        clearPendingContinuation()
+        clearPendingContinuation("disconnect")
+        cancelActiveContinuation("disconnect")
         tunnel.disconnect()
     }
 
@@ -220,7 +256,7 @@ class TunnelLauncher(
 
     /** Resolves the server to dial, distinguishing an empty profile from an empty filter match. */
     suspend fun resolveNodeOutcome(): ResolveOutcome {
-        clearPendingContinuation()
+        clearPendingContinuation("resolve")
         val nodes = profiles.nodes
         if (nodes.isEmpty()) return ResolveOutcome.NoServers
 
@@ -231,11 +267,26 @@ class TunnelLauncher(
         val candidates = ServerFilter.filterNodes(nodes, currentSettings)
         if (candidates.isEmpty()) {
             logs.warn(R.string.log_autoselect_no_filtered)
+            logs.trace(
+                TAG,
+                "resolve: no filtered candidates total=${nodes.size} " +
+                    "protocols=${currentSettings.serverFilterProtocols.size} " +
+                    "countries=${currentSettings.serverFilterCountries.size} " +
+                    "countryMode=${currentSettings.serverFilterCountryMode}",
+            )
             return ResolveOutcome.NoFilteredServers
         }
 
         if (candidates.size == 1) {
             val only = candidates.first()
+            val staleOrMissing = unmeasuredOrStaleCandidates(candidates, clock())
+            pendingContinuation.set(PendingContinuation(staleOrMissing))
+            logs.trace(
+                TAG,
+                "resolve: single candidate fresh=${staleOrMissing.isEmpty()} " +
+                    "continuation=${staleOrMissing.size} mode=${currentSettings.pingMode} " +
+                    "failover=${currentSettings.autoFailover}",
+            )
             if (only.id != chosen.id) {
                 logs.info(R.string.log_autoselect, only.name)
                 profiles.selectNode(only.id)
@@ -245,12 +296,56 @@ class TunnelLauncher(
 
         var activeCandidates = candidates
         var activeChosen = chosen
-        val fastest = fastestNode(activeCandidates) ?: run {
+        val resolveNow = clock()
+        val cachedFastest = fastestNode(activeCandidates, resolveNow)
+        val fastest = if (cachedFastest != null) {
+            // A single fresh latency (for example from failover sampling, a single-node ping, a
+            // post-consent retry, or a subscription refresh that kept one old node) lets connect
+            // start immediately, but must not leave the remaining unmeasured/stale filtered
+            // candidates permanently blank in the server list.
+            val latencies = profiles.state.value.latencies
+            val freshEnough = resolveNow - FRESH_WINDOW_MILLIS
+            var freshOk = 0
+            var freshFail = 0
+            var unmeasured = 0
+            var stale = 0
+            for (candidate in activeCandidates) {
+                val result = latencies[candidate.id]
+                when {
+                    result == null -> unmeasured++
+                    result.measuredAtEpochMillis < freshEnough -> stale++
+                    result.failed -> freshFail++
+                    else -> freshOk++
+                }
+            }
+            val staleOrMissing = unmeasuredOrStaleCandidates(activeCandidates, resolveNow)
+            val remaining = if (staleOrMissing.isNotEmpty()) {
+                prioritizeSweepOrder(staleOrMissing, activeChosen)
+            } else {
+                emptyList()
+            }
+            pendingContinuation.set(PendingContinuation(remaining))
+            logs.trace(
+                TAG,
+                "resolve: cache-hit picked=${cachedFastest.name} ms=${latencies[cachedFastest.id]?.millis ?: 0} " +
+                    "candidates=${activeCandidates.size} freshOk=$freshOk freshFail=$freshFail " +
+                    "unmeasured=$unmeasured stale=$stale continuation=${remaining.size} " +
+                    "mode=${currentSettings.pingMode} failover=${currentSettings.autoFailover}",
+            )
+            cachedFastest
+        } else {
             // Measuring is worth a few seconds here and nowhere else: this is the one moment the
             // user is already waiting for a tunnel, and picking "the fastest" off numbers from
             // last week is how the setting stops meaning anything.
+            cancelActiveContinuation("wave1_start")
             val ordered = prioritizeSweepOrder(activeCandidates, activeChosen)
-            val measuredIds = sweep(ordered)
+            logs.trace(
+                TAG,
+                "resolve: wave1 start candidates=${activeCandidates.size} ordered=${ordered.size} " +
+                    "budget=${sweepBudgetMillis}ms mode=${currentSettings.pingMode} " +
+                    "failover=${currentSettings.autoFailover}",
+            )
+            val summary = sweep(ordered)
 
             // A startup subscription refresh (SubscriptionScheduler) may replace the server list
             // while the sweep is running. Re-reading the current filtered candidates keeps us from
@@ -260,6 +355,7 @@ class TunnelLauncher(
             val refreshedCandidates = ServerFilter.filterNodes(refreshedNodes, settings.value)
             if (refreshedCandidates.isEmpty()) {
                 logs.warn(R.string.log_autoselect_no_filtered)
+                logs.trace(TAG, "resolve: wave1 refreshed candidates became empty total=${refreshedNodes.size}")
                 return ResolveOutcome.NoFilteredServers
             }
             activeCandidates = refreshedCandidates
@@ -268,10 +364,19 @@ class TunnelLauncher(
             // they finish measuring in the background instead of sitting permanently blank.
             val activeIdSet = activeCandidates.mapTo(HashSet(activeCandidates.size * 2)) { it.id }
             val orderedIds = ordered.mapTo(HashSet(ordered.size * 2)) { it.id }
-            val remaining = ordered.filter { it.id in activeIdSet && it.id !in measuredIds } +
-                activeCandidates.filter { it.id !in orderedIds && it.id !in measuredIds }
-            pendingContinuation.set(remaining)
-            fastestNode(activeCandidates)
+            val remaining = ordered.filter { it.id in activeIdSet && it.id !in summary.measuredIds } +
+                activeCandidates.filter { it.id !in orderedIds && it.id !in summary.measuredIds }
+            pendingContinuation.set(PendingContinuation(remaining))
+            val found = fastestNode(activeCandidates, clock())
+            logs.trace(
+                TAG,
+                "resolve: wave1 done ordered=${ordered.size} measured=${summary.measuredIds.size} " +
+                    "ok=${summary.okCount} fail=${summary.failCount} timedOut=${summary.timedOut} " +
+                    "elapsed=${summary.elapsedMillis}ms refreshedCandidates=${activeCandidates.size} " +
+                    "continuation=${remaining.size} found=${found?.name ?: "none"} " +
+                    "mode=${currentSettings.pingMode} failover=${currentSettings.autoFailover}",
+            )
+            found
         }
 
         val picked = fastest
@@ -324,10 +429,16 @@ class TunnelLauncher(
     }
 
     /** Fastest server among [candidates] with a usable, recent measurement, or null when there is none. */
-    fun fastestNode(candidates: List<ProxyNode> = filteredNodes()): ProxyNode? {
+    fun fastestNode(candidates: List<ProxyNode> = filteredNodes()): ProxyNode? =
+        fastestNode(candidates, clock())
+
+    internal fun fastestNode(
+        candidates: List<ProxyNode>,
+        nowMillis: Long,
+    ): ProxyNode? {
         if (candidates.isEmpty()) return null
         val latencies = profiles.state.value.latencies
-        val freshEnough = System.currentTimeMillis() - FRESH_WINDOW_MILLIS
+        val freshEnough = nowMillis - FRESH_WINDOW_MILLIS
         return candidates
             .mapNotNull { node ->
                 latencies[node.id]
@@ -338,15 +449,40 @@ class TunnelLauncher(
             ?.first
     }
 
+    /** Filtered candidates that have no latency yet or whose last reading has aged past [FRESH_WINDOW_MILLIS]. */
+    internal fun unmeasuredOrStaleCandidates(
+        candidates: List<ProxyNode>,
+        nowMillis: Long = clock(),
+    ): List<ProxyNode> {
+        if (candidates.isEmpty()) return emptyList()
+        val latencies = profiles.state.value.latencies
+        val freshEnough = nowMillis - FRESH_WINDOW_MILLIS
+        return candidates.filter { node ->
+            val result = latencies[node.id]
+            result == null || result.measuredAtEpochMillis < freshEnough
+        }
+    }
+
+    private data class SweepSummary(
+        val measuredIds: Set<String>,
+        val okCount: Int,
+        val failCount: Int,
+        val timedOut: Boolean,
+        val elapsedMillis: Long,
+    )
+
     /**
      * Measures [nodes] within [sweepBudgetMillis], flushing partial results live every
      * [SWEEP_FLUSH_INTERVAL_MILLIS] and synchronously in `finally` — even on budget timeout or
      * external cancellation — so UI rows update immediately and [fastestNode] sees every completed
      * probe before returning the set of measured node IDs.
      */
-    private suspend fun sweep(nodes: List<ProxyNode>): Set<String> {
+    private suspend fun sweep(nodes: List<ProxyNode>): SweepSummary {
         logs.info(R.string.log_autoselect_measuring, nodes.size)
+        val startedAtNanos = System.nanoTime()
         val measuredIds = ConcurrentHashMap.newKeySet<String>(nodes.size)
+        val okCount = AtomicInteger(0)
+        val failCount = AtomicInteger(0)
         val pendingFlush = ConcurrentLinkedQueue<LatencyResult>()
 
         fun flushPending() {
@@ -366,8 +502,9 @@ class TunnelLauncher(
             }
         }
 
+        var completedWithinBudget = false
         try {
-            withTimeoutOrNull(sweepBudgetMillis) {
+            val completed = withTimeoutOrNull(sweepBudgetMillis) {
                 coroutineScope {
                     val writer = launch {
                         while (isActive) {
@@ -377,21 +514,34 @@ class TunnelLauncher(
                     }
                     try {
                         latencyTester.measureAll(nodes, settings.value.pingMode) { result ->
-                            measuredIds.add(result.nodeId)
+                            if (measuredIds.add(result.nodeId)) {
+                                if (result.failed) failCount.incrementAndGet() else okCount.incrementAndGet()
+                            }
                             pendingFlush.add(result)
                         }
                     } finally {
                         writer.cancel()
                     }
                 }
+                true
             }
+            completedWithinBudget = completed == true
         } finally {
             flushPending()
         }
-        return measuredIds
+        val elapsedMillis = (System.nanoTime() - startedAtNanos) / 1_000_000L
+        return SweepSummary(
+            measuredIds = measuredIds,
+            okCount = okCount.get(),
+            failCount = failCount.get(),
+            timedOut = !completedWithinBudget,
+            elapsedMillis = elapsedMillis,
+        )
     }
 
     companion object {
+        private const val TAG = "YumiAutoSelect"
+
         /** Past this, a measurement says more about the last café's Wi-Fi than about the server. */
         const val FRESH_WINDOW_MILLIS = 30 * 60 * 1000L
 
@@ -403,4 +553,46 @@ class TunnelLauncher(
         internal const val REASON_PROVIDER_RULES = "provider rules differ"
         internal const val REASON_FAILOVER = "failover"
     }
+}
+
+/**
+ * Reconciles queued continuation candidates against the current live filtered node list and
+ * freshness window.
+ *
+ * Keeps surviving queued candidates that are still unmeasured or stale in their prioritized order,
+ * and appends any newly arrived unmeasured/stale filtered nodes (for example from a startup or
+ * post-connect subscription refresh that rotated node IDs between wave 1 and `Connected`).
+ */
+internal fun reconcileContinuationTargets(
+    queued: List<ProxyNode>,
+    currentFiltered: List<ProxyNode>,
+    latencies: Map<String, LatencyResult>,
+    nowMillis: Long,
+    freshWindowMillis: Long = TunnelLauncher.FRESH_WINDOW_MILLIS,
+    alreadyAttemptedIds: Set<String> = emptySet(),
+): List<ProxyNode> {
+    if (currentFiltered.isEmpty()) return emptyList()
+    val freshEnough = nowMillis - freshWindowMillis
+    val filteredById = currentFiltered.associateBy { it.id }
+    val seen = HashSet<String>(currentFiltered.size * 2)
+    val result = ArrayList<ProxyNode>(currentFiltered.size)
+
+    fun needsProbe(nodeId: String): Boolean {
+        if (nodeId in alreadyAttemptedIds) return false
+        val existing = latencies[nodeId]
+        return existing == null || existing.measuredAtEpochMillis < freshEnough
+    }
+
+    for (node in queued) {
+        val live = filteredById[node.id] ?: continue
+        if (needsProbe(live.id) && seen.add(live.id)) {
+            result.add(live)
+        }
+    }
+    for (node in currentFiltered) {
+        if (needsProbe(node.id) && seen.add(node.id)) {
+            result.add(node)
+        }
+    }
+    return result
 }
