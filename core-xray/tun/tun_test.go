@@ -2257,3 +2257,139 @@ func TestLinkWriter_UDPFlowUnaffectedByCommonClose(t *testing.T) {
 		})
 	}
 }
+
+// TestStackGVisor_CloseDoesNotHangWhenTCPGuardCompletesDuringClose reproduces the exact field
+// deadlock observed during wake resets: a TCP SYN enters the forwarder goroutine and is stalled in
+// TrafficGuard.AllowConnection (JNI/Binder getConnectionOwnerUid) while Close() detaches the TUN
+// endpoint and calls ipStack.Close(). If AllowConnection then returns true and the forwarder calls
+// r.CreateEndpoint after ipStack.Close(), gVisor registers a fresh StateSynRecv endpoint whose
+// handshake backoff timer takes 127s (1+2+4+8+16+32+64s), wedging ipStack.Wait() — and with it
+// yumi.Stop(), yumi.mu, and MyDropVpnService.tunnelLock — for over two minutes.
+func TestStackGVisor_CloseDoesNotHangWhenTCPGuardCompletesDuringClose(t *testing.T) {
+	ep := channel.New(64, 1500, "")
+	defer ep.Close()
+
+	guardEntered := make(chan struct{}, 2)
+	releaseGuard := make(chan struct{})
+	guard := &mockGuard{
+		fn: func(proto int, _ []byte, srcPort int, _ []byte, _ int) bool {
+			if proto == 6 && srcPort == 46002 {
+				guardEntered <- struct{}{}
+				<-releaseGuard
+			}
+			return true
+		},
+	}
+
+	s, err := NewStack(context.Background(), StackOptions{
+		Endpoint: ep,
+		Guard:    guard,
+	}, func(conn net.Conn, _ v2net.Destination) {
+		defer conn.Close()
+		buf := make([]byte, 64)
+		_, _ = conn.Read(buf)
+	})
+	if err != nil {
+		t.Fatalf("NewStack failed: %v", err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("stack.Start failed: %v", err)
+	}
+
+	srcV4 := [4]byte{172, 19, 0, 1}
+	dstV4 := [4]byte{93, 184, 216, 34}
+
+	// SYN #1 enters CreateEndpoint immediately (half-open, no ACK sent) so ipStack.Close() has a
+	// live StateSynRecv endpoint to abort, matching the two "operation aborted" log lines.
+	injectIPv4(ep, buildIPv4TCPSYN(srcV4, dstV4, 46001, 443, 1000))
+	if synAck, ok := readPacketTimeout(ep, 2*time.Second); ok {
+		synAck.DecRef()
+	} else {
+		t.Fatal("expected SYN-ACK for SYN #1")
+	}
+
+	// SYN #2 pauses inside TrafficGuard.AllowConnection until Close() is already mid-teardown.
+	injectIPv4(ep, buildIPv4TCPSYN(srcV4, dstV4, 46002, 443, 2000))
+	select {
+	case <-guardEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseGuard)
+		_ = s.Close()
+		t.Fatal("timed out waiting for SYN #2 to enter TrafficGuard")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- s.Close()
+	}()
+
+	// Release SYN #2 while Close() is tearing down the stack so AllowConnection returns true
+	// concurrently with ipStack.Close() / ipStack.Wait().
+	time.Sleep(15 * time.Millisecond)
+	close(releaseGuard)
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("stack.Close returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stack.Close() deadlocked waiting for late CreateEndpoint from in-flight TCP guard")
+	}
+}
+
+// TestStackGVisor_CloseUnderConcurrentTCPSynBurst hammers stack teardown against a burst of
+// concurrent TCP SYNs with variable guard latency (matching Android wake-up bursts).
+func TestStackGVisor_CloseUnderConcurrentTCPSynBurst(t *testing.T) {
+	srcV4 := [4]byte{172, 19, 0, 1}
+	dstV4 := [4]byte{93, 184, 216, 34}
+
+	for cycle := 0; cycle < 10; cycle++ {
+		ep := channel.New(256, 1500, "")
+		guard := &mockGuard{
+			fn: func(proto int, _ []byte, srcPort int, _ []byte, _ int) bool {
+				if proto == 6 {
+					// Stagger guard completion across the Close() window (0..20ms).
+					time.Sleep(time.Duration(srcPort%20) * time.Millisecond)
+				}
+				return true
+			},
+		}
+		s, err := NewStack(context.Background(), StackOptions{
+			Endpoint: ep,
+			Guard:    guard,
+		}, func(conn net.Conn, _ v2net.Destination) {
+			defer conn.Close()
+			buf := make([]byte, 64)
+			_, _ = conn.Read(buf)
+		})
+		if err != nil {
+			ep.Close()
+			t.Fatalf("cycle %d: NewStack failed: %v", cycle, err)
+		}
+		if err := s.Start(); err != nil {
+			ep.Close()
+			t.Fatalf("cycle %d: Start failed: %v", cycle, err)
+		}
+
+		for i := 0; i < 24; i++ {
+			injectIPv4(ep, buildIPv4TCPSYN(srcV4, dstV4, uint16(47000+i), 443, uint32(100+i)))
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- s.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				ep.Close()
+				t.Fatalf("cycle %d: Close failed: %v", cycle, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("cycle %d: Close() hung under concurrent TCP SYN burst", cycle)
+		}
+		ep.Close()
+	}
+}

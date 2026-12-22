@@ -55,10 +55,13 @@ import (
 )
 
 var (
-	// Guards the instance against a stop racing a start. Both come from Android lifecycle
-	// callbacks on different threads, and the losing order leaks a running core with no handle.
-	mu       sync.Mutex
-	instance *core.Instance
+	// Guards lifecycle transitions (startCore, Stop, ensureProbeHostLocked) against racing each
+	// other. Read-only observers (IsRunning, statsManager, balancerOverrider, runningInstanceWithCtx)
+	// read liveInstance atomically so JNI callers — including MainViewModel and LatencyTester —
+	// never stall behind a slow closing.Close(), runtime.GC(), or FreeOSMemory() inside Stop().
+	mu           sync.Mutex
+	instance     *core.Instance
+	liveInstance atomic.Pointer[core.Instance]
 
 	// Soft Go heap ceiling for Android so the runtime aggressively collects and scavenges
 	// before Android's lmkd reclaims the VPN process overnight (default GOMEMLIMIT is unlimited).
@@ -241,9 +244,7 @@ func trafficSum(direction string) int64 {
 }
 
 func statsManager() stats.Manager {
-	mu.Lock()
-	running := instance
-	mu.Unlock()
+	running := liveInstance.Load()
 	if running == nil {
 		return nil
 	}
@@ -298,9 +299,7 @@ func ActiveOutbound() string {
 }
 
 func balancerOverrider() (routing.BalancerOverrider, error) {
-	mu.Lock()
-	running := instance
-	mu.Unlock()
+	running := liveInstance.Load()
 	if running == nil {
 		return nil, errors.New("core is not running")
 	}
@@ -701,6 +700,7 @@ func startCore(
 	tagsMu.Unlock()
 
 	instance = started
+	liveInstance.Store(started)
 	success = true
 	return nil
 }
@@ -711,6 +711,7 @@ func Stop() error {
 	mu.Lock()
 	defer mu.Unlock()
 
+	liveInstance.Store(nil)
 	compositeObm.setLive(nil)
 	compositeDns.setLive(nil)
 	if stopped := cancelCoreLifecycle(); stopped != nil {
@@ -749,10 +750,10 @@ func Stop() error {
 
 // IsRunning reports whether a core is up, so the service can tell a real tunnel from a stale
 // notification without keeping a second copy of the same state in Kotlin.
+//
+// Lock-free so UI/ping callers never stall behind Start() or Stop().
 func IsRunning() bool {
-	mu.Lock()
-	defer mu.Unlock()
-	return instance != nil
+	return liveInstance.Load() != nil
 }
 
 // SetAssetPath names the directory holding geoip.dat and geosite.dat.
@@ -768,17 +769,18 @@ func Version() string {
 // --- In-process core.Dial bridge (replaces probe-in loopback SOCKS proxy) ---
 
 func runningInstanceWithCtx() (*core.Instance, context.Context, error) {
-	mu.Lock()
-	running := instance
-	mu.Unlock()
+	running := liveInstance.Load()
 	if running == nil {
 		return nil, nil, errors.New("core is not running")
 	}
 	coreLifecycleMu.RLock()
-	genCtx := activeCoreCtx
-	coreLifecycleMu.RUnlock()
+	genCtx := yumiInstances[running]
 	if genCtx == nil {
-		genCtx = context.Background()
+		genCtx = activeCoreCtx
+	}
+	coreLifecycleMu.RUnlock()
+	if genCtx == nil || liveInstance.Load() != running {
+		return nil, nil, errors.New("core is not running")
 	}
 	return running, genCtx, nil
 }

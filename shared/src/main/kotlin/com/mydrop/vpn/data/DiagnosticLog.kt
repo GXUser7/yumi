@@ -108,11 +108,12 @@ class DiagnosticLog(
     fun readRecentEntries(
         maxEntries: Int = 500,
         maxBytes: Long = 256 * 1024L,
+        nowMillis: Long = System.currentTimeMillis(),
     ): List<LogEntry> = runCatching {
         if (maxEntries <= 0 || maxBytes <= 0L) return@runCatching emptyList()
         val text = synchronized(lock) { readTail(maxBytes) }
         if (text.isEmpty()) return@runCatching emptyList()
-        parseEntries(text, maxEntries, System.currentTimeMillis())
+        parseEntries(text, maxEntries, nowMillis)
     }.getOrDefault(emptyList())
 
     /** The last [maxBytes] of both halves together, oldest first, starting on a whole line. */

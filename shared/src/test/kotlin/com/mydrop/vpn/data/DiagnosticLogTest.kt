@@ -169,15 +169,19 @@ class DiagnosticLogTest {
     @Test
     fun `readRecentEntries wraps future dates across New Year Eve to the previous year`() {
         val file = File(folder.root, "test.log")
-        val nowCal = Calendar.getInstance()
-        val futureCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 10) }
-        val stamp = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(futureCal.time)
-        file.writeText("$stamp W/Yumi rolled over line\n")
+        // Pin "now" to Jan 1 so adding days never crosses Dec 31 and breaks in late December.
+        val nowCal = Calendar.getInstance().apply {
+            set(2027, Calendar.JANUARY, 1, 0, 5, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        file.writeText("12-31 23:59:50.000 W/Yumi rolled over line\n")
 
-        val entries = journal().readRecentEntries()
+        val entries = journal().readRecentEntries(nowMillis = nowCal.timeInMillis)
         assertEquals(1, entries.size)
         val parsedCal = Calendar.getInstance().apply { timeInMillis = entries.single().timestampMillis }
-        assertEquals(nowCal.get(Calendar.YEAR) - 1, parsedCal.get(Calendar.YEAR))
+        assertEquals(2026, parsedCal.get(Calendar.YEAR))
+        assertEquals(Calendar.DECEMBER, parsedCal.get(Calendar.MONTH))
+        assertEquals(31, parsedCal.get(Calendar.DAY_OF_MONTH))
     }
 
     @Test

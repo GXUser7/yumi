@@ -54,6 +54,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface as JavaNetworkInterface
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -157,12 +158,21 @@ class MyDropVpnService : VpnService() {
         private const val TRAFFIC_POLL_MILLIS = 1_000L
 
         /**
+         * How long an explicit Disconnect / `onRevoke` waits for [tunnelLock] before closing the
+         * TUN descriptor and tearing down without waiting for a wedged native core.
+         *
+         * Keeps the UI out of an infinite `VpnState.Disconnecting` spinner and releases the TUN
+         * interface so routed apps regain direct connectivity even if a native call stalls.
+         */
+        private const val STOP_LOCK_TIMEOUT_MILLIS = 5_000L
+
+        /**
          * How long [onDestroy] will wait for the tunnel lock before tearing down without it.
          *
-         * Android's own limit for `onDestroy` is around twenty seconds; five leaves room for the
-         * rest of the teardown and is far longer than a stop has ever taken.
+         * Runs on Android's main thread, where input/foreground ANRs fire at 5 seconds. Keeping
+         * this wait at 1.5s leaves ample headroom for normal stops (~150ms) without risking an ANR.
          */
-        private const val DESTROY_LOCK_TIMEOUT_MILLIS = 5_000L
+        private const val DESTROY_LOCK_TIMEOUT_MILLIS = 1_500L
 
         /** How often a core restarted after a handover/wake is tried before the tunnel gives up. */
         private const val RESTART_ATTEMPTS = 4
@@ -440,7 +450,35 @@ class MyDropVpnService : VpnService() {
      * server switch never takes the interface down, the key never blinks in the status bar and no
      * packet escapes through the gap. It also means nothing else will ever close this.
      */
-    private var tunDescriptor: ParcelFileDescriptor? = null
+    private val tunDescriptorLock = Any()
+    @Volatile private var tunDescriptor: ParcelFileDescriptor? = null
+
+    private val shutdownCoordinator by lazy {
+        TunnelShutdownCoordinator(
+            scope = scope,
+            tunnelLock = tunnelLock,
+            connectRequests = connectRequests,
+            stopLockTimeoutMillis = STOP_LOCK_TIMEOUT_MILLIS,
+            destroyLockTimeoutMillis = DESTROY_LOCK_TIMEOUT_MILLIS,
+            onOrderlyStop = { expectedRequest, fromDestroy ->
+                stopTunnel(
+                    forceStopSelfWhenDisconnected = !fromDestroy,
+                    expectedRequest = expectedRequest,
+                    fromDestroy = fromDestroy,
+                )
+            },
+            onForcedTeardown = { reason, stopService ->
+                logs.trace(
+                    NATIVE_TAG,
+                    "teardown could not take tunnelLock in time ($reason), forcing non-blocking cleanup",
+                )
+                forceTeardownOnLockTimeout(reason = reason, stopService = stopService)
+            },
+            onStopAlreadyInProgress = { reason ->
+                logs.trace(NATIVE_TAG, "stop already in progress, ignoring duplicate request: $reason")
+            },
+        )
+    }
 
     /**
      * The per-app rules the live descriptor was built with, or null when there is no descriptor.
@@ -832,25 +870,24 @@ class MyDropVpnService : VpnService() {
     override fun onDestroy() {
         logs.trace(NATIVE_TAG, "service onDestroy #${hashCode()}")
         if (live === this) live = null
-        connectRequests.incrementAndGet()
-        pendingConnect?.cancel()
-        stopTrafficPolling()
-        scope.cancel()
-        val orderly = runBlocking {
-            withTimeoutOrNull(DESTROY_LOCK_TIMEOUT_MILLIS) {
-                tunnelLock.withLock { stopTunnel(fromDestroy = true) }
-            }
-        }
-        if (orderly == null) {
-            logs.trace(NATIVE_TAG, "teardown could not take the lock in time, forcing non-blocking cleanup")
-            forceTeardownOnDestroyTimeout()
+        shutdownCoordinator.teardownOnDestroy {
+            pendingConnect?.cancel()
+            stopTrafficPolling()
+            scope.cancel()
         }
         setLocationFgsActive(false)
         foregroundActive = false
         super.onDestroy()
     }
 
-    private fun forceTeardownOnDestroyTimeout() {
+    private fun closeTunDescriptorSafely() {
+        val descriptor = synchronized(tunDescriptorLock) {
+            tunDescriptor.also { tunDescriptor = null }
+        }
+        runCatching { descriptor?.close() }
+    }
+
+    private fun forceTeardownOnLockTimeout(reason: String, stopService: Boolean) {
         val failure = _state.value as? VpnState.Failed
         statusGeneration.incrementAndGet()
         stopTrafficPolling()
@@ -862,8 +899,7 @@ class MyDropVpnService : VpnService() {
         coreChatter.reset()
         guardRateLimiter.reset()
 
-        runCatching { tunDescriptor?.close() }
-        tunDescriptor = null
+        closeTunDescriptorSafely()
         tunAppRules = null
         tunBypassLan = null
         tunMtu = null
@@ -871,8 +907,8 @@ class MyDropVpnService : VpnService() {
         tunUidPolicy = null
         runCatching {
             val launcher = (application as? MyDropApplication)?.container?.tunnelLauncher
-            launcher?.clearPendingContinuation("destroy_timeout")
-            launcher?.cancelActiveContinuation("destroy_timeout")
+            launcher?.clearPendingContinuation(reason)
+            launcher?.cancelActiveContinuation(reason)
         }
 
         carriedUploadBytes = 0
@@ -886,9 +922,12 @@ class MyDropVpnService : VpnService() {
         setLocationFgsActive(false)
         foregroundActive = false
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        if (stopService) {
+            stopSelfSafely(lastStartId.get())
+        }
 
-        // Avoid blocking the main thread in onDestroy() if Go's stop mutex is wedged.
-        Thread({ runCatching { XrayCore.stop() } }, "yumi-destroy-core-stop").apply {
+        // Avoid blocking callers if Go's stop mutex is wedged.
+        Thread({ runCatching { XrayCore.stop() } }, "yumi-forced-core-stop").apply {
             isDaemon = true
             start()
         }
@@ -930,7 +969,11 @@ class MyDropVpnService : VpnService() {
                     )
                     return@withLock
                 }
-                val reloading = XrayCore.running
+                shutdownCoordinator.clearForcedTeardown()
+                val coreWasRunning = XrayCore.running
+                val continuingSession = coreWasRunning ||
+                    runningConfig != null ||
+                    synchronized(tunDescriptorLock) { tunDescriptor != null }
                 try {
                     nodeId = requestedNodeId
                     nodeName = requestedNodeName
@@ -948,7 +991,7 @@ class MyDropVpnService : VpnService() {
                     // time — a session counter that grows by a server's worth of traffic on every
                     // switch.
                     stopTrafficPolling()
-                    if (reloading) {
+                    if (continuingSession) {
                         carriedUploadBytes += lastUploadBytes
                         carriedDownloadBytes += lastDownloadBytes
                     }
@@ -968,7 +1011,7 @@ class MyDropVpnService : VpnService() {
                     // away whatever the close returned — which is how a field journal came to show
                     // five cores alive at once. Here the stop is a separate call with its own
                     // answer, and a stop that fails is visible instead of silent.
-                    if (reloading) {
+                    if (coreWasRunning) {
                         val closeStartedAt = SystemClock.elapsedRealtime()
                         runCatching { XrayCore.stop() }
                             .onSuccess {
@@ -986,6 +1029,14 @@ class MyDropVpnService : VpnService() {
                             }
                     }
 
+                    if (request != connectRequests.get()) {
+                        logs.trace(
+                            NATIVE_TAG,
+                            "connect request $request superseded during old core close, skipping",
+                        )
+                        return@withLock
+                    }
+
                     // After the old core has gone, not before: rebuilding the interface under a
                     // core still reading the old descriptor is a race with nothing to gain, and on
                     // the ordinary path — where the rules have not changed — this hands back the
@@ -993,6 +1044,14 @@ class MyDropVpnService : VpnService() {
                     val descriptor = tunnelFor()
                     val uidPolicy = tunUidPolicy
                         ?: throw IllegalStateException("Split-tunnel UID policy is not initialized")
+
+                    if (request != connectRequests.get()) {
+                        logs.trace(
+                            NATIVE_TAG,
+                            "connect request $request superseded before core start, skipping",
+                        )
+                        return@withLock
+                    }
 
                     val startedAt = SystemClock.elapsedRealtime()
                     XrayCore.start(
@@ -1005,8 +1064,16 @@ class MyDropVpnService : VpnService() {
                     logs.trace(
                         NATIVE_TAG,
                         "core start took ${SystemClock.elapsedRealtime() - startedAt}ms " +
-                            "(${if (reloading) "switch" else "first start"})",
+                            "(${if (continuingSession) "switch" else "first start"})",
                     )
+                    if (request != connectRequests.get()) {
+                        logs.trace(
+                            NATIVE_TAG,
+                            "connect request $request superseded during core start, stopping stale core",
+                        )
+                        runCatching { XrayCore.stop() }
+                        return@withLock
+                    }
                     runningConfig = RunningConfig(config, pinnedTag)
                     // Started by this side now. The core used to ask for it through the platform
                     // interface, which is also why it had to be stopped when the core went away —
@@ -1019,7 +1086,7 @@ class MyDropVpnService : VpnService() {
                     // A switch continues the session rather than starting one: the user did not
                     // reconnect, and restarting the clock alongside the byte counters would say
                     // they did.
-                    if (!reloading || sessionStartedAtMillis == 0L) {
+                    if (!continuingSession || sessionStartedAtMillis == 0L) {
                         sessionStartedAtMillis = System.currentTimeMillis()
                     }
                     startWakeMonitor()
@@ -1031,7 +1098,7 @@ class MyDropVpnService : VpnService() {
                         logs.trace(NATIVE_TAG, "launchPendingContinuation failed: ${error.message}")
                     }
                     logs.info(
-                        if (reloading) R.string.log_tunnel_switched else R.string.log_tunnel_up,
+                        if (continuingSession) R.string.log_tunnel_switched else R.string.log_tunnel_up,
                         nodeName,
                     )
                     updateNotification()
@@ -1040,7 +1107,7 @@ class MyDropVpnService : VpnService() {
                         ?: error::class.simpleName
                         ?: strings.get(R.string.error_core_start_failed)
                     logs.error(
-                        if (reloading) R.string.log_switch_failed else R.string.log_start_failed,
+                        if (continuingSession) R.string.log_switch_failed else R.string.log_start_failed,
                         message,
                     )
                     // Also to logcat: the in-app log is an in-memory ring buffer, so a failure that
@@ -1069,14 +1136,9 @@ class MyDropVpnService : VpnService() {
         // Retires every connect still waiting for the lock and aborts any in-flight server sweep.
         // Without this, tapping off while auto-select is probing or while connects are queued would
         // stop the tunnel and immediately watch the superseded connect raise it again.
-        val stopRequest = connectRequests.incrementAndGet()
         pendingConnect?.cancel()
-        if (_state.value.isActive) _state.value = VpnState.Disconnecting
-        scope.launch {
-            tunnelLock.withLock {
-                if (stopRequest != connectRequests.get()) return@withLock
-                stopTunnel(forceStopSelfWhenDisconnected = true, expectedRequest = stopRequest)
-            }
+        shutdownCoordinator.requestStop(reason) {
+            if (_state.value.isActive) _state.value = VpnState.Disconnecting
         }
     }
 
@@ -1124,8 +1186,7 @@ class MyDropVpnService : VpnService() {
         coreChatter.reset()
         guardRateLimiter.reset()
 
-        runCatching { tunDescriptor?.close() }
-        tunDescriptor = null
+        closeTunDescriptorSafely()
         tunAppRules = null
         tunBypassLan = null
         tunMtu = null
@@ -1612,7 +1673,7 @@ class MyDropVpnService : VpnService() {
                     if (rebuildTun && !LockdownBypassPolicy.needsTunRebuild(tunLockdownEnabled, currentLockdownEnabled())) {
                         return@withLock
                     }
-                    val existingDescriptor = tunDescriptor ?: return@withLock
+                    val existingDescriptor = synchronized(tunDescriptorLock) { tunDescriptor } ?: return@withLock
                     val config = runningConfig ?: return@withLock
                     if (!rebuildTun && tunUidPolicy == null) return@withLock
                     val requestBeforeReset = connectRequests.get()
@@ -1624,8 +1685,24 @@ class MyDropVpnService : VpnService() {
                     lastUploadBytes = 0
                     lastDownloadBytes = 0
 
-                    runCatching { XrayCore.stop() }.onFailure { err ->
-                        logs.trace(NATIVE_TAG, "core stop before $reason restart failed: ${err.message}")
+                    val stopStartedAt = SystemClock.elapsedRealtime()
+                    runCatching { XrayCore.stop() }
+                        .onSuccess {
+                            logs.trace(
+                                NATIVE_TAG,
+                                "core stop before $reason restart took ${SystemClock.elapsedRealtime() - stopStartedAt}ms",
+                            )
+                        }
+                        .onFailure { err ->
+                            logs.trace(
+                                NATIVE_TAG,
+                                "core stop before $reason restart failed after " +
+                                    "${SystemClock.elapsedRealtime() - stopStartedAt}ms: ${err.message}",
+                            )
+                        }
+                    if (requestBeforeReset != connectRequests.get()) {
+                        logs.trace(NATIVE_TAG, "reset ($reason) superseded after core stop, yielding")
+                        return@withLock
                     }
                     val descriptor = if (rebuildTun) {
                         val built = runCatching { tunnelFor() }
@@ -1650,17 +1727,12 @@ class MyDropVpnService : VpnService() {
                         stopTunnel(expectedRequest = requestBeforeReset)
                         return@withLock
                     }
-                    var attempt = 0
-                    var failure: Throwable?
-                    do {
-                        if (attempt > 0) {
-                            val backoff = RESTART_BACKOFF_MILLIS[
-                                (attempt - 1).coerceAtMost(RESTART_BACKOFF_MILLIS.lastIndex),
-                            ]
-                            delay(backoff)
-                        }
-                        attempt++
-                        failure = runCatching {
+                    val restartStartedAt = SystemClock.elapsedRealtime()
+                    val restartResult = runCoreResetRestartAttempts(
+                        maxAttempts = RESTART_ATTEMPTS,
+                        backoffMillis = RESTART_BACKOFF_MILLIS,
+                        isSuperseded = { requestBeforeReset != connectRequests.get() },
+                        startCore = {
                             XrayCore.start(
                                 config.json,
                                 descriptor.fd,
@@ -1668,35 +1740,52 @@ class MyDropVpnService : VpnService() {
                                 ::protectSocket,
                                 uidPolicy::allowConnection,
                             )
-                        }.exceptionOrNull()
-                        if (failure != null) {
+                        },
+                        onAttemptFailed = { attempt, failure ->
                             logs.trace(
                                 NATIVE_TAG,
                                 "core restart after $reason failed " +
                                     "(attempt $attempt/$RESTART_ATTEMPTS): ${failure.message}",
                             )
-                        }
-                    } while (failure != null && attempt < RESTART_ATTEMPTS)
+                        },
+                    )
 
-                    if (failure == null) {
-                        runningConfig = config.copy(pinnedTag = activeTag)
-                        synchronized(wakeRecovery) {
-                            wakeRecovery.onCoreReset(SystemClock.elapsedRealtime())
+                    when (restartResult) {
+                        CoreResetRestartResult.Succeeded -> {
+                            logs.trace(
+                                NATIVE_TAG,
+                                "core restart after $reason took ${SystemClock.elapsedRealtime() - restartStartedAt}ms",
+                            )
+                            runningConfig = config.copy(pinnedTag = activeTag)
+                            synchronized(wakeRecovery) {
+                                wakeRecovery.onCoreReset(SystemClock.elapsedRealtime())
+                            }
+                            startTrafficPolling()
+                            if (notifyWatchdog && _screenOn.value) {
+                                _handovers.tryEmit(reason)
+                            }
+                            return@withLock
                         }
-                        startTrafficPolling()
-                        if (notifyWatchdog && _screenOn.value) {
-                            _handovers.tryEmit(reason)
+
+                        is CoreResetRestartResult.Superseded -> {
+                            logs.trace(NATIVE_TAG, "reset ($reason) superseded during restart, yielding")
+                            if (restartResult.coreStarted) {
+                                runCatching { XrayCore.stop() }
+                            }
+                            return@withLock
                         }
-                        return@withLock
+
+                        is CoreResetRestartResult.Failed -> {
+                            val failure = restartResult.error
+                            val message = failure.message
+                                ?: failure::class.simpleName
+                                ?: strings.get(R.string.error_core_start_failed)
+                            logs.error(R.string.log_start_failed, message)
+                            android.util.Log.e("MyDropVpn", "core failed to restart after $reason", failure)
+                            _state.value = VpnState.Failed(nodeId, message)
+                            stopTunnel(expectedRequest = requestBeforeReset)
+                        }
                     }
-
-                    val message = failure.message
-                        ?: failure::class.simpleName
-                        ?: strings.get(R.string.error_core_start_failed)
-                    logs.error(R.string.log_start_failed, message)
-                    android.util.Log.e("MyDropVpn", "core failed to restart after $reason", failure)
-                    _state.value = VpnState.Failed(nodeId, message)
-                    stopTunnel(expectedRequest = requestBeforeReset)
                 }
             } finally {
                 releaseWakeLockSafely(wakeLock)
@@ -1756,7 +1845,7 @@ class MyDropVpnService : VpnService() {
         val settings = container.settings.value
         val wanted = container.installedApps.rules(settings)
         val lockdownEnabled = currentLockdownEnabled()
-        val existing = tunDescriptor ?: return establishTunnel()
+        val existing = synchronized(tunDescriptorLock) { tunDescriptor } ?: return establishTunnel()
         if (wanted == tunAppRules &&
             tunBypassLan == settings.bypassLan &&
             tunMtu == settings.mtu &&
@@ -1902,7 +1991,9 @@ class MyDropVpnService : VpnService() {
 
         val descriptor = builder.establish()
             ?: throw IllegalStateException(strings.get(R.string.error_establish_null))
-        tunDescriptor = descriptor
+        synchronized(tunDescriptorLock) {
+            tunDescriptor = descriptor
+        }
         tunAppRules = appRules
         tunBypassLan = settings.bypassLan
         tunMtu = settings.mtu
@@ -2386,4 +2477,147 @@ internal class PendingConnectCoordinator(
     fun cancel() {
         activeJob.getAndSet(null)?.cancel()
     }
+}
+
+/**
+ * Serializes stop and destroy teardown against [tunnelLock] with bounded lock wait so a wedged
+ * native core or slow network reset can never trap Disconnect in `VpnState.Disconnecting` or
+ * trigger a 5-second main-thread ANR in `onDestroy()`.
+ */
+internal class TunnelShutdownCoordinator(
+    private val scope: CoroutineScope,
+    private val tunnelLock: Mutex,
+    private val connectRequests: AtomicLong,
+    private val stopLockTimeoutMillis: Long,
+    private val destroyLockTimeoutMillis: Long,
+    private val onOrderlyStop: (expectedRequest: Long, fromDestroy: Boolean) -> Unit,
+    private val onForcedTeardown: (reason: String, stopService: Boolean) -> Unit,
+    private val onStopAlreadyInProgress: (reason: String) -> Unit = {},
+) {
+    private val stopScheduleLock = Any()
+    private val activeStopJob = AtomicReference<Job?>(null)
+    private val activeStopRequest = AtomicLong(-1L)
+    private val forcedTeardownActive = AtomicBoolean(false)
+
+    val isForcedTeardownActive: Boolean
+        get() = forcedTeardownActive.get()
+
+    fun clearForcedTeardown() {
+        forcedTeardownActive.set(false)
+    }
+
+    /**
+     * Queues a stop behind [tunnelLock]. Repeated stop requests while a stop is already the latest
+     * request share the running timeout instead of resetting the countdown.
+     */
+    fun requestStop(
+        reason: String,
+        onQueued: (request: Long) -> Unit,
+    ): Long? {
+        val stopRequest: Long
+        lateinit var job: Job
+        synchronized(stopScheduleLock) {
+            val current = connectRequests.get()
+            if (activeStopRequest.get() == current && activeStopJob.get()?.isActive == true) {
+                onStopAlreadyInProgress(reason)
+                return null
+            }
+            stopRequest = connectRequests.incrementAndGet()
+            activeStopRequest.set(stopRequest)
+            onQueued(stopRequest)
+            job = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val acquired = withTimeoutOrNull(stopLockTimeoutMillis) {
+                        tunnelLock.withLock {
+                            if (stopRequest != connectRequests.get()) return@withLock
+                            forcedTeardownActive.set(false)
+                            onOrderlyStop(stopRequest, false)
+                        }
+                        true
+                    }
+                    if (acquired == null && stopRequest == connectRequests.get()) {
+                        if (forcedTeardownActive.compareAndSet(false, true)) {
+                            onForcedTeardown("stop_timeout", true)
+                        }
+                    }
+                } finally {
+                    activeStopJob.compareAndSet(job, null)
+                }
+            }
+            activeStopJob.getAndSet(job)?.cancel()
+        }
+        job.start()
+        return stopRequest
+    }
+
+    /**
+     * Tears down synchronously from `Service.onDestroy()`.
+     *
+     * If a stop timeout already forced non-blocking teardown because [tunnelLock] was wedged,
+     * skips waiting on the lock so `onDestroy()` does not stall the main thread a second time.
+     */
+    fun teardownOnDestroy(
+        beforeLockWait: () -> Unit,
+    ) {
+        val destroyRequest = connectRequests.incrementAndGet()
+        activeStopJob.getAndSet(null)?.cancel()
+        beforeLockWait()
+        if (forcedTeardownActive.get()) {
+            return
+        }
+        val orderly = runBlocking {
+            withTimeoutOrNull(destroyLockTimeoutMillis) {
+                tunnelLock.withLock {
+                    forcedTeardownActive.set(false)
+                    onOrderlyStop(destroyRequest, true)
+                }
+                true
+            }
+        }
+        if (orderly == null && forcedTeardownActive.compareAndSet(false, true)) {
+            onForcedTeardown("destroy_timeout", false)
+        }
+    }
+}
+
+internal sealed interface CoreResetRestartResult {
+    data object Succeeded : CoreResetRestartResult
+    data class Superseded(val coreStarted: Boolean) : CoreResetRestartResult
+    data class Failed(val error: Throwable, val attempts: Int) : CoreResetRestartResult
+}
+
+internal suspend fun runCoreResetRestartAttempts(
+    maxAttempts: Int,
+    backoffMillis: LongArray,
+    isSuperseded: () -> Boolean,
+    startCore: () -> Unit,
+    onAttemptFailed: (attempt: Int, error: Throwable) -> Unit,
+    sleep: suspend (Long) -> Unit = { delay(it) },
+): CoreResetRestartResult {
+    if (isSuperseded()) return CoreResetRestartResult.Superseded(coreStarted = false)
+    var attempt = 0
+    var lastFailure: Throwable? = null
+    while (attempt < maxAttempts) {
+        if (attempt > 0) {
+            val backoff = backoffMillis[(attempt - 1).coerceAtMost(backoffMillis.lastIndex)]
+            sleep(backoff)
+            if (isSuperseded()) return CoreResetRestartResult.Superseded(coreStarted = false)
+        }
+        attempt++
+        val failure = runCatching { startCore() }.exceptionOrNull()
+        if (failure == null) {
+            return if (isSuperseded()) {
+                CoreResetRestartResult.Superseded(coreStarted = true)
+            } else {
+                CoreResetRestartResult.Succeeded
+            }
+        }
+        lastFailure = failure
+        onAttemptFailed(attempt, failure)
+        if (isSuperseded()) return CoreResetRestartResult.Superseded(coreStarted = false)
+    }
+    return CoreResetRestartResult.Failed(
+        error = lastFailure ?: IllegalStateException("core restart failed"),
+        attempts = attempt,
+    )
 }

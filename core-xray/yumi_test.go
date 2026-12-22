@@ -1201,3 +1201,90 @@ func TestConfigureMemoryLimit(t *testing.T) {
 		t.Fatalf("expected limit %d, got %d", androidSoftMemoryLimit, applied)
 	}
 }
+
+type blockingWaitEndpoint struct {
+	stack.LinkEndpoint
+	waitEntered chan struct{}
+	releaseWait chan struct{}
+	enterOnce   sync.Once
+}
+
+func (e *blockingWaitEndpoint) Wait() {
+	e.enterOnce.Do(func() {
+		close(e.waitEntered)
+	})
+	<-e.releaseWait
+	e.LinkEndpoint.Wait()
+}
+
+// TestStateReadersDoNotBlockWhileStopIsClosing verifies that IsRunning, Uplink, Downlink,
+// ActiveOutbound, SelectOutbound, and ProbeHTTP return immediately instead of stalling on yumi.mu
+// while Stop() is in the middle of tearing down the core.
+func TestStateReadersDoNotBlockWhileStopIsClosing(t *testing.T) {
+	_ = Stop()
+
+	raw := channel.New(16, 1400, "")
+	defer raw.Close()
+	ep := &blockingWaitEndpoint{
+		LinkEndpoint: raw,
+		waitEntered:  make(chan struct{}),
+		releaseWait:  make(chan struct{}),
+	}
+
+	if err := startCore(testConfigJSON("", "", false), 0, "proxy-a", testProtector{}, &testGuard{allow: true}, ep); err != nil {
+		t.Fatalf("startCore failed: %v", err)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- Stop()
+	}()
+
+	select {
+	case <-ep.waitEntered:
+	case <-time.After(2 * time.Second):
+		close(ep.releaseWait)
+		<-stopDone
+		t.Fatal("timed out waiting for Stop() to enter endpoint.Wait()")
+	}
+
+	readersDone := make(chan error, 1)
+	go func() {
+		if IsRunning() {
+			readersDone <- fmt.Errorf("IsRunning() must return false immediately once Stop() starts")
+			return
+		}
+		if Uplink() != 0 || Downlink() != 0 {
+			readersDone <- fmt.Errorf("Uplink/Downlink must return 0 while stopping")
+			return
+		}
+		if ActiveOutbound() != "" {
+			readersDone <- fmt.Errorf("ActiveOutbound() must return empty while stopping")
+			return
+		}
+		if err := SelectOutbound("proxy-b"); err == nil {
+			readersDone <- fmt.Errorf("SelectOutbound() must fail while stopping")
+			return
+		}
+		if _, err := ProbeHTTP("http://127.0.0.1:80/generate_204", 200, false); err == nil {
+			readersDone <- fmt.Errorf("ProbeHTTP() must fail immediately while stopping")
+			return
+		}
+		readersDone <- nil
+	}()
+
+	select {
+	case err := <-readersDone:
+		close(ep.releaseWait)
+		if stopErr := <-stopDone; stopErr != nil {
+			t.Fatalf("Stop() returned error: %v", stopErr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(ep.releaseWait)
+		<-stopDone
+		t.Fatal("state readers blocked on yumi.mu while Stop() was tearing down the core")
+	}
+}

@@ -54,6 +54,7 @@ type stackGVisor struct {
 	stack        *stack.Stack
 	endpoint     stack.LinkEndpoint
 	udpForwarder *udpConnectionHandler
+	handshakeWg  sync.WaitGroup
 }
 
 // NewStack builds a gVisor netstack around the provided LinkEndpoint and TrafficGuard.
@@ -95,43 +96,7 @@ func (t *stackGVisor) Start() error {
 		return err
 	}
 
-	tcpForwarder := tcp.NewForwarder(ipStack, 0, 65535, func(r *tcp.ForwarderRequest) {
-		go func(r *tcp.ForwarderRequest) {
-			id := r.ID()
-			srcIP, _, okSrc := normalizeAddr(id.RemoteAddress)
-			dstIP, dstAddr, okDst := normalizeAddr(id.LocalAddress)
-			if !okSrc || !okDst || id.RemotePort == 0 || id.LocalPort == 0 {
-				r.Complete(true)
-				return
-			}
-			if t.guard != nil && !t.guard.AllowConnection(6, srcIP, int(id.RemotePort), dstIP, int(id.LocalPort)) {
-				// Immediate RST pre-SYN-ACK; never calls CreateEndpoint or dispatches.
-				r.Complete(true)
-				return
-			}
-
-			var wq waiter.Queue
-			ep, err := r.CreateEndpoint(&wq)
-			if err != nil {
-				errors.LogError(t.ctx, err.String())
-				r.Complete(true)
-				return
-			}
-
-			options := ep.SocketOptions()
-			options.SetKeepAlive(false)
-			options.SetReuseAddress(true)
-			options.SetReusePort(true)
-
-			t.handleConnection(
-				gonet.NewTCPConn(&wq, ep),
-				v2net.TCPDestination(v2net.IPAddress(dstAddr.AsSlice()), v2net.Port(id.LocalPort)),
-			)
-
-			ep.Close()
-			r.Complete(false)
-		}(r)
-	})
+	tcpForwarder := tcp.NewForwarder(ipStack, 0, 65535, t.handleTCPForward)
 	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
 
 	udpForwarder := newUDPConnectionHandler(t.guard, t.handleConnection, t.writeRawUDPPacket)
@@ -195,14 +160,116 @@ func (t *stackGVisor) Close() error {
 		ep.Attach(nil)
 		ep.Wait()
 	}
+
+	// Abort all registered/cleanup endpoints and wait for any in-flight TCP forwarder
+	// CreateEndpoint() calls (tracked by handshakeWg) to unwind BEFORE s.Wait().
+	//
+	// Why this loop is necessary: tcp.Forwarder runs each SYN handler in its own goroutine, and
+	// TrafficGuard.AllowConnection crosses JNI/Binder outside t.mu. Any goroutine that entered
+	// handshakeWg just before t.closed flipped to true may register a new StateSynRecv endpoint
+	// after the initial s.Close() pass. Calling s.Wait() while such an endpoint exists blocks
+	// for gVisor's full handshake backoff (1+2+4+8+16+32+64 = 127s) because no ACK can arrive
+	// once ep.Attach(nil) has stopped the TUN reader.
 	s.Close()
-	for _, endpoint := range s.CleanupEndpoints() {
-		endpoint.Abort()
+	handshakesDone := make(chan struct{})
+	go func() {
+		t.handshakeWg.Wait()
+		close(handshakesDone)
+	}()
+
+	abortAllEndpoints := func() {
+		for _, endpoint := range s.RegisteredEndpoints() {
+			endpoint.Abort()
+		}
+		for _, endpoint := range s.CleanupEndpoints() {
+			endpoint.Abort()
+		}
 	}
+
+	abortAllEndpoints()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-handshakesDone:
+			goto drained
+		case <-ticker.C:
+			abortAllEndpoints()
+		}
+	}
+drained:
+	// Final sweep after handshakeWg reaches 0: no new TCP endpoints can ever be registered on s
+	// now, and aborting RegisteredEndpoints before CleanupEndpoints covers any endpoint moving
+	// between the two sets so s.Wait() returns immediately.
+	abortAllEndpoints()
+
 	// RemoveNIC inside Wait() closes qDisc, drains its dispatcher goroutine, and closes the
 	// endpoint's internal stopfd without closing the caller-owned TUN file descriptor.
 	s.Wait()
 	return nil
+}
+
+func (t *stackGVisor) handleTCPForward(r *tcp.ForwarderRequest) {
+	id := r.ID()
+	srcIP, _, okSrc := normalizeAddr(id.RemoteAddress)
+	dstIP, dstAddr, okDst := normalizeAddr(id.LocalAddress)
+	if !okSrc || !okDst || id.RemotePort == 0 || id.LocalPort == 0 {
+		r.Complete(!t.isClosed())
+		return
+	}
+	if t.isClosed() {
+		r.Complete(false)
+		return
+	}
+	if t.guard != nil && !t.guard.AllowConnection(6, srcIP, int(id.RemotePort), dstIP, int(id.LocalPort)) {
+		// Immediate RST pre-SYN-ACK; never calls CreateEndpoint or dispatches.
+		r.Complete(!t.isClosed())
+		return
+	}
+
+	// Atomically verify !t.closed and join handshakeWg under t.mu.RLock so Close() knows the
+	// exact bounded set of goroutines that may still enter r.CreateEndpoint(&wq).
+	t.mu.RLock()
+	if t.closed {
+		t.mu.RUnlock()
+		r.Complete(false)
+		return
+	}
+	t.handshakeWg.Add(1)
+	t.mu.RUnlock()
+
+	var wq waiter.Queue
+	ep, err := r.CreateEndpoint(&wq)
+	if err != nil {
+		if !t.isClosed() {
+			errors.LogError(t.ctx, err.String())
+		}
+		r.Complete(!t.isClosed())
+		t.handshakeWg.Done()
+		return
+	}
+	// Release the forwarder's inFlight entry and SYN PacketBuffer as soon as the endpoint exists.
+	r.Complete(false)
+
+	if t.isClosed() {
+		ep.Abort()
+		ep.Close()
+		t.handshakeWg.Done()
+		return
+	}
+	t.handshakeWg.Done()
+
+	options := ep.SocketOptions()
+	options.SetKeepAlive(false)
+	options.SetReuseAddress(true)
+	options.SetReusePort(true)
+
+	t.handleConnection(
+		gonet.NewTCPConn(&wq, ep),
+		v2net.TCPDestination(v2net.IPAddress(dstAddr.AsSlice()), v2net.Port(id.LocalPort)),
+	)
+
+	ep.Close()
 }
 
 func (t *stackGVisor) isClosed() bool {
