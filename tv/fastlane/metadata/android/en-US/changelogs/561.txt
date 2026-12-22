@@ -1,0 +1,3 @@
+- Fixed a 2-minute tunnel hang and lost internet on Android TV after wake caused by a gVisor TCP handshake race during Stop().
+- Made Xray state/stats/ping reads lock-free and added bounded shutdown timeouts (5s stop, 1.5s onDestroy) so Disconnect never freezes or triggers ANR.
+- Stripped terminal provider catch-all rules and +local DNS entries so auto-select provider profiles never shadow ad-blocking or Russian bypass rules.
