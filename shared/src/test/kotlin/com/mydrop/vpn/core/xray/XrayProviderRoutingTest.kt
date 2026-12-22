@@ -231,4 +231,39 @@ class XrayProviderRoutingTest {
         assertEquals(before.json, after.json)
         assertEquals(0, after.providerRules)
     }
+
+    @Test
+    fun `cached provider catch-all rule is stripped so adblock and Russian bypass remain reachable`() {
+        val cachedWithCatchAll = ProviderProfile(
+            rules = listOf(
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put("domain", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("domain:2ip.ru"))))
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Proxy,
+                ),
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put("network", kotlinx.serialization.json.JsonPrimitive("tcp,udp"))
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Proxy,
+                ),
+            ),
+        )
+        val built = document(
+            provider = cachedWithCatchAll,
+            settings = AppSettings(routingMode = RoutingMode.Rules, blockAds = true),
+        )
+        val rules = built.root().rules()
+        val catchAlls = rules.filter {
+            it["network"]?.jsonPrimitive?.content == "tcp,udp" &&
+                it["domain"] == null && it["ip"] == null && it["port"] == null && it["protocol"] == null
+        }
+        assertEquals(1, built.providerRules)
+        assertEquals(1, built.providerRulesDropped)
+        assertEquals("Only the terminal client fallback catch-all may exist", 1, catchAlls.size)
+        assertEquals(rules.last(), catchAlls.single())
+        assertTrue(rules.indexOfDomain("geosite:category-ads-all") in 0 until rules.lastIndex)
+        assertTrue(rules.indexOfDomain("geosite:category-ru") in 0 until rules.lastIndex)
+    }
 }

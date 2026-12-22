@@ -18,6 +18,7 @@ import com.mydrop.vpn.core.model.RoutingMode
 import com.mydrop.vpn.core.model.TlsOptions
 import com.mydrop.vpn.core.model.TransportOptions
 import com.mydrop.vpn.core.net.isNumericAddress
+import com.mydrop.vpn.core.parse.ProviderProfileParser
 import java.net.InetAddress
 import java.util.Base64
 import com.mydrop.vpn.core.net.splitHostPort
@@ -415,6 +416,7 @@ object XrayConfigFactory {
     private val LIST_CONDITIONS = setOf("domain", "ip", "source", "sourceIP")
 
     private fun providerRule(rule: ProviderRule, keeps: (String) -> Boolean): JsonObject? {
+        if (ProviderProfileParser.isCatchAllMatch(rule.match)) return null
         val conditions = LinkedHashMap<String, JsonElement>()
         for ((key, value) in rule.match) {
             if (key !in LIST_CONDITIONS) {

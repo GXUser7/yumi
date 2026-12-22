@@ -162,14 +162,76 @@ object ProviderProfileParser {
         return settings.keys.all { it == "domainStrategy" }
     }
 
+    private val LIST_CONDITIONS = setOf("domain", "ip", "source", "sourceIP", "protocol")
+
     private fun translate(rule: JsonObject, roles: Map<String, ProviderTarget?>): ProviderRule? {
         val tag = rule.str("balancerTag") ?: rule.str("outboundTag") ?: return null
         val target = roles[tag] ?: return null
         if (rule.keys.any { it !in CARRIED_CONDITIONS && it !in STRUCTURAL_KEYS }) return null
-        val match = JsonObject(rule.filterKeys { it in CARRIED_CONDITIONS })
-        // Xray refuses a rule with no condition at all, so there is nothing to carry.
-        if (match.isEmpty()) return null
+        val rawMatch = LinkedHashMap<String, JsonElement>()
+        for ((key, value) in rule) {
+            if (key !in CARRIED_CONDITIONS) continue
+            if (key in LIST_CONDITIONS) {
+                val entries = stringEntriesOf(value).map(String::trim).filter(String::isNotEmpty)
+                if (entries.isEmpty()) return null
+                rawMatch[key] = JsonArray(entries.map(::JsonPrimitive))
+            } else {
+                rawMatch[key] = value
+            }
+        }
+        val match = JsonObject(rawMatch)
+        // Xray refuses a rule with no condition at all, and a terminal catch-all ahead of client
+        // routing rules shadows ad-blocking, Russian bypass, and custom fallback rules.
+        if (match.isEmpty() || isCatchAllMatch(match)) return null
         return ProviderRule(match = match, target = target)
+    }
+
+    /**
+     * True when [match] selects all ordinary traffic rather than narrowing by host, IP range,
+     * protocol, or specific port (e.g. `{"network":"tcp,udp"}`, `{"port":"0-65535"}`, or
+     * `{"ip":["0.0.0.0/0","::/0"]}`). Carrying a provider's terminal catch-all rule ahead of
+     * client routing rules shadows ad-blocking, geo bypasses, and the client's own fallback.
+     */
+    internal fun isCatchAllMatch(match: JsonObject): Boolean {
+        if (match.isEmpty()) return true
+        return match.entries.none { (key, value) -> isNarrowingCondition(key, value) }
+    }
+
+    private fun isNarrowingCondition(key: String, value: JsonElement): Boolean = when (key) {
+        "network" -> !coversAllNetworks(value)
+        "port", "sourcePort" -> !coversAllPorts(value)
+        "ip", "source", "sourceIP" -> !coversAllIpv4Traffic(value)
+        "domain", "protocol" -> stringEntriesOf(value).isNotEmpty()
+        "attrs" -> (value as? JsonObject)?.isNotEmpty() == true
+        else -> true
+    }
+
+    private fun coversAllNetworks(value: JsonElement): Boolean {
+        val tokens = stringEntriesOf(value)
+            .flatMap { it.split(',') }
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return "tcp" in tokens && "udp" in tokens
+    }
+
+    private fun coversAllPorts(value: JsonElement): Boolean {
+        val entries = stringEntriesOf(value)
+            .flatMap { it.split(',') }
+            .map { it.replace(" ", "").trim() }
+            .filter { it.isNotEmpty() }
+        return entries.isNotEmpty() && entries.any { it == "0-65535" || it == "1-65535" }
+    }
+
+    private fun coversAllIpv4Traffic(value: JsonElement): Boolean {
+        val entries = stringEntriesOf(value).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        return entries.isEmpty() || "0.0.0.0/0" in entries
+    }
+
+    private fun stringEntriesOf(value: JsonElement): List<String> = when (value) {
+        is JsonPrimitive -> value.contentOrNullSafe()?.let(::listOf).orEmpty()
+        is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.contentOrNullSafe() }
+        else -> emptyList()
     }
 
     private fun dnsOf(document: JsonObject): ProviderDns? {
@@ -199,8 +261,11 @@ object ProviderProfileParser {
 
     /** The resolver as this core reads it, or null when it cannot be asked from here. */
     private fun usableResolver(raw: String): String? {
-        if (raw.trim().lowercase() in UNUSABLE_RESOLVERS) return null
-        return XrayConfigFactory.xrayResolver(raw)
+        val trimmed = raw.trim()
+        if (trimmed.lowercase() in UNUSABLE_RESOLVERS) return null
+        val scheme = trimmed.substringBefore("://", "").lowercase()
+        if (scheme.endsWith("+local")) return null
+        return XrayConfigFactory.xrayResolver(trimmed)
     }
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNullSafe()

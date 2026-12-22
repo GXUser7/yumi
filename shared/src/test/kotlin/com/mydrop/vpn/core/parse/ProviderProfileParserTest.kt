@@ -173,4 +173,37 @@ class ProviderProfileParserTest {
         val dns = ProviderProfileParser.parse(document)!!.getValue("R").dns!!
         assertEquals(listOf("8.8.8.8"), dns.servers.map { it.jsonPrimitive.content })
     }
+
+    @Test
+    fun `terminal catch-all rules without inboundTag and empty lists are dropped while narrowing rules stay`() {
+        val document = """
+            {"remarks": "CatchAll",
+             "outbounds": [{"tag": "proxy", "protocol": "vless"}, {"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}],
+             "routing": {"rules": [
+               {"type": "field", "domain": ["domain:2ip.ru"], "outboundTag": "proxy"},
+               {"type": "field", "domain": ["domain:example.org"], "network": "tcp,udp", "outboundTag": "proxy"},
+               {"type": "field", "network": "udp", "port": "443", "outboundTag": "block"},
+               {"type": "field", "ip": ["::/0"], "outboundTag": "block"},
+               {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"},
+               {"type": "field", "network": "UDP, TCP", "port": "0-65535", "outboundTag": "proxy"},
+               {"type": "field", "port": "1-65535", "outboundTag": "proxy"},
+               {"type": "field", "ip": ["0.0.0.0/0", "::/0"], "outboundTag": "proxy"},
+               {"type": "field", "ip": ["0.0.0.0/0"], "outboundTag": "proxy"},
+               {"type": "field", "domain": ["   "], "network": "tcp", "outboundTag": "proxy"}
+             ]}}
+        """.trimIndent()
+
+        val profile = ProviderProfileParser.parse(document)!!.getValue("CatchAll")
+        assertEquals(4, profile.rules.size)
+        assertEquals(6, profile.skippedRules)
+        assertEquals(
+            listOf(
+                setOf("domain"),
+                setOf("domain", "network"),
+                setOf("network", "port"),
+                setOf("ip"),
+            ),
+            profile.rules.map { it.match.keys },
+        )
+    }
 }
